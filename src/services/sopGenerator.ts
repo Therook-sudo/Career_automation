@@ -1,30 +1,31 @@
-import { GoogleGenerativeAI } from '@google/generative-ai';
-import dotenv from 'dotenv';
 import { supabase } from '../lib/supabase';
+import { genAI, generateText } from '../lib/gemini';
 import { getBaseProfile } from './aiTailor';
 
-dotenv.config();
-
-const apiKey = process.env.GEMINI_API_KEY || '';
-const genAI = apiKey ? new GoogleGenerativeAI(apiKey) : null;
-
 /**
- * AI Statement of Purpose (SOP) Generator for MSc University Applications
+ * AI Statement of Purpose (SOP) Generator for MSc University Applications.
  */
 export async function generateSopForProgramme(programmeId: string): Promise<string> {
-  const { data: programme, error } = await supabase.from('programmes').select('*').eq('id', programmeId).single();
+  const { data: programme, error } = await supabase
+    .from('programmes')
+    .select('*')
+    .eq('id', programmeId)
+    .single();
   if (error || !programme) {
     throw new Error(`Programme with ID ${programmeId} not found.`);
   }
 
   const userProfile = await getBaseProfile();
   const candidateName = userProfile?.full_name || 'Chukwuemeka Abiodun Ezeliora';
-  const rawProfile = userProfile?.raw_resume_text || 'First Class Honours (4.76/5.00 CGPA) Computer Science graduate and DevOps & Cloud Engineer with experience in Kubernetes, Terraform, AWS, and Security.';
+  const rawProfile =
+    userProfile?.raw_resume_text ||
+    'First Class Honours (4.76/5.00 CGPA) Computer Science graduate and DevOps & Cloud Engineer with experience in Kubernetes, Terraform, AWS, and Security.';
   const sampleStyle = userProfile?.parsed_json?.sop_sample || '';
 
   if (!genAI) {
     // Fallback SOP draft template
-    const fallbackSop = `STATEMENT OF PURPOSE\n\n` +
+    const fallbackSop =
+      `STATEMENT OF PURPOSE\n\n` +
       `Applicant: ${candidateName}\n` +
       `Target Programme: ${programme.name}\n` +
       `University: ${programme.university} (${programme.country})\n\n` +
@@ -35,8 +36,6 @@ export async function generateSopForProgramme(programmeId: string): Promise<stri
     await saveSopDraft(programmeId, fallbackSop);
     return fallbackSop;
   }
-
-  const model = genAI.getGenerativeModel({ model: 'gemini-1.5-flash' });
 
   const prompt = `
 You are an expert academic advisor writing an authentic, publication-grade Statement of Purpose (SOP) for an elite European Masters degree application.
@@ -69,9 +68,7 @@ Write the complete Statement of Purpose below:
 `;
 
   try {
-    const response = await model.generateContent(prompt);
-    const sopText = response.response.text().trim();
-
+    const sopText = (await generateText(prompt)).trim();
     await saveSopDraft(programmeId, sopText);
     return sopText;
   } catch (err: any) {
@@ -81,15 +78,20 @@ Write the complete Statement of Purpose below:
 }
 
 /**
- * Saves SOP draft to scholarship_applications record
+ * Saves SOP draft to scholarship_applications record.
  */
-async function saveSopDraft(programmeId: string, sopText: string) {
-  const { data: existing } = await supabase.from('scholarship_applications').select('id').eq('programme_id', programmeId).single();
+async function saveSopDraft(programmeId: string, sopText: string): Promise<void> {
+  const { data: existing } = await supabase
+    .from('scholarship_applications')
+    .select('id')
+    .eq('programme_id', programmeId)
+    .maybeSingle();
 
   if (existing) {
-    await supabase.from('scholarship_applications').update({
-      sop_draft: sopText
-    }).eq('id', existing.id);
+    await supabase
+      .from('scholarship_applications')
+      .update({ sop_draft: sopText })
+      .eq('id', existing.id);
   } else {
     await supabase.from('scholarship_applications').insert({
       programme_id: programmeId,

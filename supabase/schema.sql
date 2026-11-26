@@ -21,6 +21,13 @@ CREATE TABLE IF NOT EXISTS jobs (
     posted_date TIMESTAMP WITH TIME ZONE,
     application_deadline TIMESTAMP WITH TIME ZONE,
     status VARCHAR(50) DEFAULT 'open', -- 'open', 'closed', 'applied', 'archived'
+    match_score INTEGER CHECK (match_score BETWEEN 1 AND 5),
+    matched_skills TEXT[] DEFAULT '{}',
+    skill_gaps TEXT[] DEFAULT '{}',
+    red_flags TEXT[] DEFAULT '{}',
+    fit_summary TEXT,
+    evaluated_at TIMESTAMP WITH TIME ZONE,
+    last_checked_at TIMESTAMP WITH TIME ZONE,
     created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
     updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
 );
@@ -30,7 +37,7 @@ CREATE TABLE IF NOT EXISTS jobs (
 -- -------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS job_applications (
     id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
-    job_id UUID REFERENCES jobs(id) ON DELETE CASCADE,
+    job_id UUID UNIQUE REFERENCES jobs(id) ON DELETE CASCADE,
     application_channel VARCHAR(100) DEFAULT 'portal', -- 'portal', 'email', 'referral', 'linkedin_dm'
     date_applied TIMESTAMP WITH TIME ZONE,
     status VARCHAR(50) DEFAULT 'planning', -- 'planning', 'applied', 'interview', 'offer', 'rejected', 'no_response'
@@ -73,6 +80,7 @@ CREATE TABLE IF NOT EXISTS email_outreach (
     status VARCHAR(50) DEFAULT 'scheduled', -- 'scheduled', 'sent', 'replied', 'bounced', 'cancelled'
     send_at TIMESTAMP WITH TIME ZONE NOT NULL,
     sent_at TIMESTAMP WITH TIME ZONE,
+    provider_message_id VARCHAR(255),
     follow_up_sequence_id INTEGER DEFAULT 1, -- 1: initial, 2: reminder, 3: value-add, 4: breakup
     created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
 );
@@ -118,7 +126,7 @@ CREATE TABLE IF NOT EXISTS scholarships (
 CREATE TABLE IF NOT EXISTS scholarship_applications (
     id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
     scholarship_id UUID REFERENCES scholarships(id) ON DELETE SET NULL,
-    programme_id UUID REFERENCES programmes(id) ON DELETE CASCADE,
+    programme_id UUID UNIQUE REFERENCES programmes(id) ON DELETE CASCADE,
     date_started TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
     date_submitted TIMESTAMP WITH TIME ZONE,
     status VARCHAR(50) DEFAULT 'planning', -- 'planning', 'in_progress', 'submitted', 'result_pending', 'accepted', 'rejected'
@@ -183,10 +191,14 @@ CREATE TABLE IF NOT EXISTS user_profile (
 -- -------------------------------------------------------------------------
 CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status);
 CREATE INDEX IF NOT EXISTS idx_jobs_posted_date ON jobs(posted_date DESC);
+CREATE INDEX IF NOT EXISTS idx_jobs_last_checked ON jobs(last_checked_at ASC NULLS FIRST);
+CREATE INDEX IF NOT EXISTS idx_jobs_match_score ON jobs(match_score DESC);
 CREATE INDEX IF NOT EXISTS idx_job_apps_status ON job_applications(status);
+CREATE INDEX IF NOT EXISTS idx_job_apps_last_update ON job_applications(last_update DESC);
 CREATE INDEX IF NOT EXISTS idx_scholarships_deadline ON scholarships(deadline ASC);
 CREATE INDEX IF NOT EXISTS idx_tasks_due_date ON tasks(due_date ASC);
 CREATE INDEX IF NOT EXISTS idx_email_outreach_status ON email_outreach(status, send_at);
+CREATE INDEX IF NOT EXISTS idx_email_outreach_provider_id ON email_outreach(provider_message_id);
 
 -- Automatic updated_at trigger function
 CREATE OR REPLACE FUNCTION update_updated_at_column()
@@ -200,3 +212,68 @@ $$ language 'plpgsql';
 CREATE TRIGGER update_jobs_updated_at
 BEFORE UPDATE ON jobs
 FOR EACH ROW EXECUTE PROCEDURE update_updated_at_column();
+
+-- -------------------------------------------------------------------------
+-- Row Level Security
+--
+-- The bot uses the service-role key, which bypasses RLS. The dashboard uses
+-- the public anon key, so it is limited to public opportunity data plus two
+-- sanitized views (no CV text, no email bodies, no contact emails).
+-- -------------------------------------------------------------------------
+ALTER TABLE jobs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE job_applications ENABLE ROW LEVEL SECURITY;
+ALTER TABLE contacts ENABLE ROW LEVEL SECURITY;
+ALTER TABLE email_outreach ENABLE ROW LEVEL SECURITY;
+ALTER TABLE programmes ENABLE ROW LEVEL SECURITY;
+ALTER TABLE scholarships ENABLE ROW LEVEL SECURITY;
+ALTER TABLE scholarship_applications ENABLE ROW LEVEL SECURITY;
+ALTER TABLE tasks ENABLE ROW LEVEL SECURITY;
+ALTER TABLE metrics ENABLE ROW LEVEL SECURITY;
+ALTER TABLE user_profile ENABLE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS "Public read jobs" ON jobs;
+CREATE POLICY "Public read jobs" ON jobs
+    FOR SELECT TO anon, authenticated USING (true);
+
+DROP POLICY IF EXISTS "Public read programmes" ON programmes;
+CREATE POLICY "Public read programmes" ON programmes
+    FOR SELECT TO anon, authenticated USING (true);
+
+DROP POLICY IF EXISTS "Public read scholarships" ON scholarships;
+CREATE POLICY "Public read scholarships" ON scholarships
+    FOR SELECT TO anon, authenticated USING (true);
+
+-- Everything else is service-role only.
+REVOKE ALL ON user_profile, job_applications, scholarship_applications, contacts, email_outreach, tasks, metrics
+    FROM anon, authenticated;
+GRANT SELECT ON jobs, programmes, scholarships TO anon, authenticated;
+
+-- Sanitized dashboard views. These expose only what the UI renders.
+CREATE OR REPLACE VIEW dashboard_applications AS
+SELECT
+    id,
+    job_id,
+    status,
+    date_applied,
+    last_update,
+    created_at
+FROM job_applications;
+
+CREATE OR REPLACE VIEW dashboard_outreach AS
+SELECT
+    eo.id,
+    eo.job_id,
+    j.company,
+    j.title AS job_title,
+    c.name AS recruiter_name,
+    eo.channel,
+    eo.subject,
+    eo.status,
+    eo.send_at,
+    eo.sent_at,
+    eo.follow_up_sequence_id
+FROM email_outreach eo
+LEFT JOIN contacts c ON c.id = eo.contact_id
+LEFT JOIN jobs j ON j.id = eo.job_id;
+
+GRANT SELECT ON dashboard_applications, dashboard_outreach TO anon, authenticated;

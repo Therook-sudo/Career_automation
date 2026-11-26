@@ -1,19 +1,50 @@
-name: Deploy Pipeline to Contabo VPS
+name: CI & Deploy to VPS
 
 on:
   push:
-    branches: [ main ]
+    branches: [main]
+  pull_request:
+    branches: [main]
   workflow_dispatch:
 
-jobs:
-  deploy:
-    runs-on: ubuntu-latest
+permissions:
+  contents: read
 
+concurrency:
+  group: production-deploy
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Type-check & build
+    runs-on: ubuntu-latest
     steps:
-      - name: Checkout Repository
+      - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Deploy to VPS via SSH
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Type-check and compile
+        run: npm run build
+
+      - name: Validate n8n workflow JSON
+        run: node -e "JSON.parse(require('fs').readFileSync('n8n/google_sheets_sync_workflow.json','utf8')); console.log('n8n workflow JSON is valid')"
+
+  deploy:
+    name: Deploy to Contabo VPS
+    needs: build
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - name: Deploy over SSH
         uses: appleboy/ssh-action@v1.0.3
         with:
           host: ${{ secrets.SERVER_HOST }}
@@ -25,30 +56,39 @@ jobs:
           script: |
             set -e
             echo "🚀 Starting Deployment on VPS..."
-            
-            # Directory where the pipeline is hosted
+
             TARGET_DIR="/root/career_automation"
-            
-            if [ ! -d "$TARGET_DIR" ]; then
+
+            if [ ! -d "$TARGET_DIR/.git" ]; then
               echo "📂 Cloning repository for the first time..."
+              rm -rf "$TARGET_DIR"
               git clone https://github.com/Therook-sudo/Career_automation.git "$TARGET_DIR"
             fi
-            
+
             cd "$TARGET_DIR"
-            
-            echo "📥 Pulling latest changes from main branch..."
+
+            echo "📥 Fetching latest main..."
+            git fetch --prune origin main
             git reset --hard origin/main
-            git pull origin main
-            
-            # Inject .env file from GitHub Secrets if provided
+
             if [ -n "${{ secrets.ENV_FILE }}" ]; then
-              echo "${{ secrets.ENV_FILE }}" > .env
+              cat > .env <<'ENVEOF'
+            ${{ secrets.ENV_FILE }}
+            ENVEOF
+              chmod 600 .env
               echo "🔒 Injected production .env file"
+            else
+              echo "⚠️ ENV_FILE secret is empty; using the .env already on the server."
             fi
-            
+
             echo "🐳 Building and restarting Docker containers..."
             docker compose down --remove-orphans || true
-            docker compose up -d --build
-            
-            echo "✅ Deployment Successful!"
-            docker ps --filter "name=pipeline" --filter "name=n8n"
+            docker compose up -d --build --remove-orphans
+
+            echo "⏳ Waiting for bot container..."
+            sleep 10
+            docker inspect -f '{{.State.Running}}' pipeline_bot | grep -q true
+            docker compose ps
+
+            echo "✅ Deployment successful"
+            docker image prune -f

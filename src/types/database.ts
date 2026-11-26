@@ -11,6 +11,13 @@ export interface Job {
   posted_date?: string;
   application_deadline?: string;
   status: 'open' | 'closed' | 'applied' | 'archived';
+  match_score?: number | null;
+  matched_skills?: string[] | null;
+  skill_gaps?: string[] | null;
+  red_flags?: string[] | null;
+  fit_summary?: string | null;
+  evaluated_at?: string | null;
+  last_checked_at?: string | null;
   created_at?: string;
   updated_at?: string;
 }
@@ -54,6 +61,7 @@ export interface EmailOutreach {
   status: 'scheduled' | 'sent' | 'replied' | 'bounced' | 'cancelled';
   send_at: string;
   sent_at?: string;
+  provider_message_id?: string | null;
   follow_up_sequence_id: number;
   created_at?: string;
 }

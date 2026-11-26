@@ -5,8 +5,8 @@
 This document defines the complete end-to-end data flow for the **Scholarship and MSc Programme Tracker** within Path Pilot. 
 
 Unlike the career pipeline—which operates on high-frequency scraping of fast-decaying job listings—the scholarship pipeline operates on a **curated seasonal intake and deadline-driven pattern**:
-1. **Fixed-Horizon Intake**: Seeded university programmes and linked scholarship opportunities with static application deadlines.
-2. **Reverse Deadline Scheduling**: Admission tasks are scheduled backwards against an internal baseline (`now + 3 months`) using extracted buffer days.
+1. **Fixed-Horizon Intake**: Seeded university programmes and linked scholarship opportunities. A placeholder deadline is only generated when a scholarship row is first inserted; existing deadlines are preserved on refresh.
+2. **Reverse Deadline Scheduling**: Admission tasks are scheduled backwards from the linked scholarship deadline (or a `now + 3 months` fallback when no deadline exists) using extracted buffer days.
 3. **Application State & Asset Tracking**: Generates structured document checklists in `tasks` and customized Statement of Purpose (SOP) drafts in `scholarship_applications`.
 
 All components, database schemas, and service contracts align strictly with [`docs/COMPONENT_MAP.md`](./COMPONENT_MAP.md).
@@ -25,14 +25,19 @@ sequenceDiagram
     participant User as Candidate / Applicant<br/>(Telegram Client)
     participant Checklist as Document Checklist Generator<br/>(checklistGenerator.ts)
     participant SOP as Statement of Purpose (SOP) Generator<br/>(sopGenerator.ts)
-    participant LLM as AI Orchestration Engine<br/>(gemini-1.5-flash)
+    participant LLM as AI Orchestration Engine<br/>(gemini-2.5-flash)
 
-    Note over Seed,Fetcher: Step 1: Programme & Scholarship Sourcing (Startup Sweep Only)
+    Note over Seed,Fetcher: Step 1: Programme & Scholarship Sourcing (startup, daily refresh, /fetch_schools)
     Fetcher->>Seed: Read SEED_PROGRAMMES array
     Fetcher->>DB: UPSERT into programmes (onConflict: main_link)
     DB-->>Fetcher: Programme record persisted
     opt When is_fully_funded == true
-        Fetcher->>DB: UPSERT into scholarships (onConflict: application_link, deadline: now + 4m)
+        Fetcher->>DB: Look up scholarship by application_link
+        alt Scholarship exists
+            Fetcher->>DB: UPDATE metadata, preserve existing deadline
+        else Scholarship is new
+            Fetcher->>DB: INSERT scholarship (deadline placeholder: now + 4m)
+        end
         DB-->>Fetcher: Linked scholarship record persisted
     end
 
@@ -52,9 +57,10 @@ sequenceDiagram
         Checklist->>DB: SELECT programme WHERE id = schoolId
         Checklist->>DB: SELECT user_profile (via getBaseProfile)
         Checklist->>DB: SELECT / INSERT scholarship_applications (status: 'planning')
+        Checklist->>DB: SELECT earliest scholarships.deadline WHERE programme_id
         Checklist->>LLM: Extract tasks with bufferDaysBeforeDeadline & priority
         LLM-->>Checklist: JSON array [{ description, bufferDaysBeforeDeadline, priority }]
-        Note over Checklist,DB: Computes dueDate = (now + 3m) - bufferDays (Never reads scholarships table)
+        Note over Checklist,DB: Computes dueDate = (scholarship deadline or now + 3m) - bufferDays
         loop For Each Task
             Checklist->>DB: INSERT into tasks (due_date: dueDate, status: 'pending')
         end
@@ -65,14 +71,14 @@ sequenceDiagram
         User->>Bot: /sop <school_id>
         Bot->>User: "✍️ Generating Tailored Statement of Purpose (SOP) for School ID: <school_id>..."
         Bot->>SOP: generateSopForProgramme(schoolId)
-        Note over SOP,DB: Reads only raw_resume_text & full_name (sop_sample is not consumed)
-        SOP->>DB: SELECT programme & user_profile (raw_resume_text, full_name)
-        DB-->>SOP: Candidate experience & Programme curriculum
+        Note over SOP,DB: Reads raw_resume_text, full_name and parsed_json.sop_sample
+        SOP->>DB: SELECT programme & user_profile (raw_resume_text, full_name, parsed_json)
+        DB-->>SOP: Candidate experience, sample voice & Programme curriculum
         SOP->>LLM: Generate 500-700 word academic SOP
         LLM-->>SOP: Academic Statement of Purpose text
         SOP->>DB: UPDATE / INSERT scholarship_applications (sop_draft: sopText, status: 'planning')
         SOP-->>Bot: SOP string
-        Bot->>User: Render SOP draft preview snippet & database confirmation
+        Bot->>User: Render SOP draft preview (up to 3000 chars) & database confirmation
     end
 
     Note over User,Bot: Step 4: Schedule & Deadline Tracking (On-Demand)
@@ -87,15 +93,15 @@ sequenceDiagram
 ## 3. Detailed Step-by-Step Data Flow
 
 ### Step 1: Programme & Scholarship Sourcing
-* **Trigger Type**: Executed **strictly once automatically at container startup** (with a 5-second initial delay) via `runScholarshipSourcingPipeline()`. 
-  > *Implementation Note*: While `/fetch_schools` is advertised in the bot's `/help` menu, it has **no registered `bot.command('fetch_schools')` handler** in `src/bot/index.ts` and cannot be triggered on demand via slash command.
+* **Trigger Type**: Runs 5 seconds after container startup, every 24 hours, and on demand via `/fetch_schools`.
 * **Executing Component**: `Scholarship & Programme Sourcing Engine` (`src/services/scholarshipFetcher.ts`).
 * **Input Data**:
   * `SEED_PROGRAMMES` hardcoded array containing European MSc opportunities (e.g., SECCLO Erasmus Mundus, TU Delft Cloud Computing, KTH Cybersecurity, DAAD Germany).
 * **Internal Processing**:
   1. Iterates over seed items and executes `UPSERT` on the `programmes` table using `onConflict: 'main_link'`.
-  2. For fully funded programmes (`is_fully_funded: true`), dynamically computes a target application deadline of **`now + 4 months`** (`deadlineDate.setMonth(now.getMonth() + 4)`).
-  3. Upserts linked scholarship records into the `scholarships` table using `onConflict: 'application_link'`.
+  2. For fully funded programmes (`is_fully_funded: true`), looks up an existing scholarship by `application_link`.
+  3. **Existing scholarship**: refreshes name/provider/country/coverage/eligibility/tags but **preserves the existing `deadline`**, so restarts never shift a real deadline.
+  4. **New scholarship**: inserts a placeholder deadline of **`now + 4 months`** (`deadlineDate.setMonth(now.getMonth() + 4)`). Replace it with the real university deadline in Supabase.
 * **Database Mutations**:
   * **`programmes`**: `name`, `university`, `country`, `field`, `degree_level`, `tuition_fee`, `is_fully_funded`, `duration`, `main_link`, `notes`.
   * **`scholarships`**: `programme_id`, `name`, `provider`, `country`, `coverage`, `eligibility_summary`, `deadline`, `application_link`, `tags`.
@@ -141,7 +147,7 @@ sequenceDiagram
   * The candidate can trigger three distinct action paths / user commands:
     1. **Checklist Generation**: `/checklist <school_id>` to convert admission criteria into scheduled tasks.
     2. **SOP Generation**: `/sop <school_id>` to synthesize a university-specific Statement of Purpose.
-    3. **Tone Calibration**: `/sop_sample <text>` to save custom writing style samples in `user_profile.parsed_json.sop_sample`. *(Note: Saved to database, but not currently read by `sopGenerator.ts`)*.
+    3. **Tone Calibration**: `/sop_sample <text>` to save custom writing style samples in `user_profile.parsed_json.sop_sample`. The SOP generator reads this sample and adopts its narrative cadence and structure. `/sop sample <text>` and `/sopsample <text>` are aliases.
 
 ---
 
@@ -153,6 +159,7 @@ sequenceDiagram
   2. Queries `programmes` table: `SELECT * FROM programmes WHERE id = schoolId`.
   3. Queries `user_profile` table via `getBaseProfile()`: `SELECT * FROM user_profile LIMIT 1`.
   4. Queries `scholarship_applications` table: `SELECT id FROM scholarship_applications WHERE programme_id = schoolId`.
+  5. Queries `scholarships` for the earliest non-null deadline linked to the programme.
 * **Internal Processing & Application Record**:
   1. Checks for existing record in `scholarship_applications` table where `programme_id = schoolId`.
   2. **Conditional Insert Only (No Updates)**: If no record exists, inserts an initial planning record:
@@ -163,17 +170,21 @@ sequenceDiagram
        date_started: new Date().toISOString()
      })
      ```
-     > *Architectural Contract*: `checklistGenerator.ts:30-38` performs **only a `SELECT id` and a conditional `INSERT`** when no record exists. It **never issues an `UPDATE`** against `scholarship_applications` (the only component that executes an `UPDATE` on `scholarship_applications` is `sopGenerator.ts:saveSopDraft` when persisting drafted SOP text). Subsequent `/checklist` invocations for the same school leave the existing application row untouched and insert a fresh batch of pending tasks linked to that application ID.
-  3. **Baseline Deadline Derivation & Decoupling**:
-     * `checklistGenerator.ts:40-41` instantiates its own internal baseline deadline:
+     > *Architectural Contract*: `programme_id` is `UNIQUE` in `scholarship_applications` (enforced by `001_hardening.sql` for existing installs), so repeated `/checklist` invocations reuse the same application row. Tasks are still inserted fresh on each call.
+  3. **Deadline Derivation**:
+     * `checklistGenerator.ts` selects the earliest `scholarships.deadline` for the programme:
        ```typescript
-       const targetDeadline = new Date();
-       targetDeadline.setMonth(targetDeadline.getMonth() + 3); // 90 days default buffer
+       const { data: linkedScholarship } = await supabase
+         .from('scholarships')
+         .select('deadline')
+         .eq('programme_id', programmeId)
+         .not('deadline', 'is', null)
+         .order('deadline', { ascending: true })
+         .limit(1)
+         .maybeSingle();
        ```
-     * **Architectural Trace & Verification of Negative Boundary**:
-       * The generator queries `programmes`, calls `getBaseProfile()` to query `user_profile`, and queries/inserts into `scholarship_applications`.
-       * However, `checklistGenerator.ts` **never queries or reads the `scholarships` table**. Consequently, the `scholarships.deadline` (`now + 4 months`) displayed in `/scholarships` cannot reach the due date calculations. Task due dates are calculated completely independently against the internal `now + 3 months` baseline.
-* **AI Extraction (`gemini-1.5-flash`)**:
+     * The real scholarship deadline is used when present; otherwise the generator falls back to `now + 3 months` so tasks are still scheduled.
+* **AI Extraction (`gemini-2.5-flash`)**:
   * Sends structured prompt with programme curriculum, university details, and funding status.
   * Requests JSON array of tasks with `bufferDaysBeforeDeadline` and `priority`:
     ```json
@@ -188,7 +199,7 @@ sequenceDiagram
     ```
 * **Reverse Due Date Calculation & Persistence**:
   * For each task item, computes:
-    $$\text{dueDate} = (\text{now} + 3\text{ months}) - \text{bufferDaysBeforeDeadline}$$
+    $$\text{dueDate} = (\text{scholarship deadline} \ \text{or} \ \text{now} + 3\text{ months}) - \text{bufferDaysBeforeDeadline}$$
   * Inserts record into `tasks` table:
     * `entity_type`: `'scholarship'`
     * `entity_id`: `scholarship_applications.id` (or `programmeId`)
@@ -207,10 +218,10 @@ sequenceDiagram
 * **Input Data Received**:
   1. `schoolId`: String UUID.
   2. Queries `programmes` table for target university, country, degree level, and field.
-  3. Queries `user_profile` table for `candidateName` (`user_profile.full_name`) and `rawProfile` (`user_profile.raw_resume_text`).
-  > *Architectural Note*: While `/sop_sample <text>` updates `user_profile.parsed_json.sop_sample`, `sopGenerator.ts:20-23` reads only `full_name` and `raw_resume_text`. The `parsed_json.sop_sample` field is **not consumed** by the prompt generator.
+  3. Queries `user_profile` table for `candidateName` (`user_profile.full_name`), `rawProfile` (`user_profile.raw_resume_text`), and `sampleStyle` (`user_profile.parsed_json.sop_sample`).
+  > *Architectural Note*: When a sample exists, `sopGenerator.ts` injects it into the prompt with instructions to adopt its narrative cadence, paragraph transitions, and structure.
 * **AI Orchestration & Prompt Guardrails**:
-  * Prompts `gemini-1.5-flash` to author a 500–700 word academic SOP following a 5-stage structure:
+  * Prompts `gemini-2.5-flash` to author a 500–700 word academic SOP following a 5-stage structure:
     1. *Introduction & Hook*: Expressing passion for the specific university and degree.
     2. *Technical Background*: Linking candidate's DevOps, Kubernetes, and Cloud experience to academic readiness.
     3. *Curriculum Alignment*: Citing specific labs, coursework, and research focus in the target field.
@@ -221,7 +232,7 @@ sequenceDiagram
     * If record exists for `programme_id`: `UPDATE scholarship_applications SET sop_draft = sopText WHERE id = existing.id` (`sopGenerator.ts:80-83`).
     * If new: `INSERT INTO scholarship_applications (programme_id, status, sop_draft, date_started) VALUES (programmeId, 'planning', sopText, now())` (`sopGenerator.ts:85-90`).
 * **User-Facing Delivery**:
-  * Bot delivers a formatted message containing the first 800 characters of the drafted SOP, confirming full persistence under the `scholarship_applications` record.
+  * Bot delivers a formatted message containing up to the first 3000 characters of the drafted SOP, confirming full persistence under the `scholarship_applications` record.
 
 ---
 
@@ -262,7 +273,9 @@ The table below catalogs every potential failure mode across the scholarship lif
 | **Missing `GEMINI_API_KEY` (SOP)** | SOP requested without Gemini API credentials configured. | `sopGenerator.ts:24-36` detects `!genAI` and synthesizes a structured template SOP referencing candidate name, programme, university, and field; persists draft to `scholarship_applications`. | `📜 Statement of Purpose (SOP) Draft Created!` *(Delivers structured template SOP and saves to database)* |
 | **Gemini AI API Runtime Error (Checklist)** | Gemini rate limit, quota exhaustion, or invalid JSON response. | `checklistGenerator.ts:84-90` catches error, logs warning to console, and falls back to a 2-task array (Draft SOP [30d, urgent], Recommendation letters [25d, high]), persisting tasks to `tasks`. | Generates 2 fallback tasks and renders confirmation without crashing. Console logs: `⚠️ Gemini Checklist extraction error: <message>`. |
 | **Gemini AI API Runtime Error (SOP)** | Gemini rate limit, quota exhaustion, or network disconnect. | `sopGenerator.ts:68-71` catches error, logs to console, and rethrows `err`. `src/bot/index.ts:434-436` catches exception and formats message. | `⚠️ Error generating SOP: <error_message>` |
-| **Database Upsert Failure on Sourcing** | Supabase connection issue during startup seeding. | `scholarshipFetcher.ts:84` suppresses individual record insert errors and skips incrementing counters. Startup `.catch()` in `src/bot/index.ts:560` logs error to console. | Console logs: `Initial school fetch error: <error_message>`. No user-facing bot alert dispatched. |
+| **Database Upsert Failure on Sourcing** | Supabase connection issue during startup, scheduled, or `/fetch_schools` seeding. | `scholarshipFetcher.ts` logs the failing record and skips incrementing counters. Startup/scheduled `.catch()` calls in `src/bot/index.ts` log to console; `/fetch_schools` reports failure to the user. | Console logs: `Initial school fetch error: <error_message>` / `Scheduled school fetch error: <error_message>`; `/fetch_schools` replies `⚠️ Failed to complete school sourcing sweep.` |
+| **Missing Linked Deadline** | Programme has no scholarship row, or the scholarship deadline is `NULL`. | `checklistGenerator.ts` falls back to `now + 3 months` as the planning horizon. | Checklist is generated normally; due dates are relative to the fallback horizon. |
+| **Duplicate Checklist Run** | Candidate runs `/checklist <school_id>` more than once. | `scholarship_applications.programme_id` is `UNIQUE`, so the existing application row is reused and a fresh batch of tasks is inserted. | Renders the new task batch without creating a second application record. |
 
 ---
 
@@ -270,9 +283,9 @@ The table below catalogs every potential failure mode across the scholarship lif
 
 | Stage | Producer Component | Consumer Component | Input Data Contract | Output Data Contract |
 | :--- | :--- | :--- | :--- | :--- |
-| **1. Seed & Sourcing** | `SEED_PROGRAMMES` constant | `Scholarship & Programme Sourcing Engine` (`scholarshipFetcher.ts`) | Hardcoded array of European MSc opportunities | `programmes` records (`onConflict: 'main_link'`) & `scholarships` records (`onConflict: 'application_link'`, `deadline = now + 4m`) |
-| **2. Discovery** | `Persistence & Data Storage Layer` (`programmes` & `scholarships` tables) | Candidate (Telegram User) | User commands `/schools` or `/scholarships` | Formatted opportunity cards with funding status, deadlines (`now + 4m`), and UUIDs |
+| **1. Seed & Sourcing** | `SEED_PROGRAMMES` constant | `Scholarship & Programme Sourcing Engine` (`scholarshipFetcher.ts`) | Hardcoded array of European MSc opportunities | `programmes` records (`onConflict: 'main_link'`); `scholarships` metadata INSERTed with a `now + 4m` placeholder or UPDATEd with the existing deadline preserved |
+| **2. Discovery** | `Persistence & Data Storage Layer` (`programmes` & `scholarships` tables) | Candidate (Telegram User) | User commands `/schools` or `/scholarships` | Formatted opportunity cards with funding status, real deadlines, and UUIDs |
 | **3. Decision** | Discovery card outputs | Candidate (Telegram User) | Target `school_id` UUID | `/checklist <school_id>`, `/sop <school_id>`, or `/sop_sample <text>` |
-| **4. Checklist Engine** | `Document Checklist Generator` (`checklistGenerator.ts`) & `AI Orchestration Engine` (`gemini-1.5-flash`) | `Persistence & Data Storage Layer` (`tasks` & `scholarship_applications` tables) | Target `programme` record, `user_profile` (via `getBaseProfile`), and `scholarship_applications` (independent baseline: `now + 3m`) | `scholarship_applications` record (`status: 'planning'`) and multiple `tasks` records with calculated `due_date = (now + 3m) - bufferDays` |
-| **5. SOP Engine** | `Statement of Purpose (SOP) Generator` (`sopGenerator.ts`) & `AI Orchestration Engine` (`gemini-1.5-flash`) | `Persistence & Data Storage Layer` (`scholarship_applications` table) & User | Target `programme` record & `user_profile` (`full_name`, `raw_resume_text`) | `scholarship_applications.sop_draft` (500–700 word academic essay) and Telegram preview snippet |
+| **4. Checklist Engine** | `Document Checklist Generator` (`checklistGenerator.ts`) & `AI Orchestration Engine` (`gemini-2.5-flash`) | `Persistence & Data Storage Layer` (`tasks` & `scholarship_applications` tables) | Target `programme` record, `user_profile` (via `getBaseProfile`), linked `scholarships.deadline`, and `scholarship_applications` | `scholarship_applications` record (`status: 'planning'`) and multiple `tasks` records with `due_date = (scholarship deadline or now + 3m) - bufferDays` |
+| **5. SOP Engine** | `Statement of Purpose (SOP) Generator` (`sopGenerator.ts`) & `AI Orchestration Engine` (`gemini-2.5-flash`) | `Persistence & Data Storage Layer` (`scholarship_applications` table) & User | Target `programme` record & `user_profile` (`full_name`, `raw_resume_text`, optional `parsed_json.sop_sample`) | `scholarship_applications.sop_draft` (500–700 word academic essay) and a Telegram preview of up to 3000 characters |
 | **6. Task Tracking** | `Persistence & Data Storage Layer` (`tasks` table) | Candidate (Telegram User) | `/tasks` command | 5 nearest pending tasks sorted chronologically by `due_date` |

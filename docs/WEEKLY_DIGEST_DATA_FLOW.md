@@ -19,41 +19,53 @@ sequenceDiagram
     participant Bot as Telegraf Bot Worker<br/>(src/bot/index.ts)
     participant Engine as Metrics Engine<br/>(metricsEngine.ts)
     participant DB as Persistence Layer<br/>(Supabase PostgreSQL)
-    participant LLM as Google Gemini API<br/>(gemini-1.5-flash)
+    participant LLM as Google Gemini API<br/>(gemini-2.5-flash)
 
     Note over User,Bot: Step 1: Digest Request Invocation
     User->>Bot: /report
     Bot->>User: "📊 Computing 7-Day Performance Metrics & Funnel Velocity..."
     Bot->>Engine: computeWeeklyMetrics()
 
-    Note over Engine,DB: Step 2: Sequential Windowed & Snapshot Queries
+    Note over Engine,DB: Step 2: Windowed & Snapshot Queries
     Engine->>Engine: Compute weekStart (now - 7d) & fourteenDaysAgo (now - 14d)
-    
-    Engine->>DB: 1. SELECT COUNT FROM jobs WHERE created_at >= weekStart
+
+    Engine->>DB: SELECT COUNT FROM jobs WHERE created_at >= weekStart
     DB-->>Engine: sourcedJobsCount
-    Engine->>DB: 2. SELECT COUNT FROM job_applications WHERE created_at >= weekStart
+    Engine->>DB: SELECT COUNT FROM job_applications WHERE created_at >= weekStart
     DB-->>Engine: applicationsSentCount
-    Engine->>DB: 3. SELECT COUNT FROM job_applications WHERE status = 'interview' AND last_update >= weekStart
+    Engine->>DB: SELECT COUNT FROM job_applications WHERE status IN ('interview','offer','rejected') AND last_update >= weekStart
     DB-->>Engine: responsesReceivedCount
-    Engine->>DB: 4. SELECT COUNT FROM job_applications WHERE status = 'interview'
-    DB-->>Engine: interviewsCount (All-time snapshot)
-    Engine->>DB: 5. SELECT COUNT FROM email_outreach WHERE status = 'sent' AND sent_at >= weekStart
+    Engine->>DB: SELECT COUNT FROM job_applications WHERE status = 'interview'
+    DB-->>Engine: interviewsCount (all-time active snapshot)
+    Engine->>DB: SELECT COUNT FROM job_applications WHERE status = 'offer' AND last_update >= weekStart
+    DB-->>Engine: offersCount (this week)
+    Engine->>DB: SELECT COUNT FROM job_applications WHERE status IN ('applied','interview','offer','rejected','no_response')
+    DB-->>Engine: submittedAllTime (offer-rate denominator)
+    Engine->>DB: SELECT COUNT FROM job_applications WHERE status = 'offer'
+    DB-->>Engine: offersAllTime (offer-rate numerator)
+    Engine->>DB: SELECT COUNT FROM email_outreach WHERE status = 'sent' AND sent_at >= weekStart
     DB-->>Engine: outreachSentCount
-    Engine->>DB: 6. SELECT COUNT FROM email_outreach WHERE status = 'replied' AND created_at >= weekStart
+    Engine->>DB: SELECT COUNT FROM email_outreach WHERE status = 'replied' AND created_at >= weekStart
     DB-->>Engine: outreachRepliedCount
-    Engine->>DB: 7. SELECT COUNT FROM job_applications WHERE created_at <= fourteenDaysAgo
-    DB-->>Engine: totalOlderApps (Baseline for ghosting)
-    Engine->>DB: 8. SELECT COUNT FROM job_applications WHERE status = 'applied' AND created_at <= fourteenDaysAgo
-    DB-->>Engine: ghostedApps (Ghosting numerator)
+    Engine->>DB: SELECT COUNT, channel = 'linkedin_dm' FROM email_outreach (sent / replied this week)
+    DB-->>Engine: dmSentCount, dmRepliedCount
+    Engine->>DB: SELECT COUNT FROM job_applications WHERE created_at <= fourteenDaysAgo
+    DB-->>Engine: totalOlderApps (ghosting denominator)
+    Engine->>DB: SELECT COUNT FROM job_applications WHERE status = 'applied' AND created_at <= fourteenDaysAgo
+    DB-->>Engine: ghostedApps (ghosting numerator)
+    Engine->>DB: SELECT date_applied, created_at, last_update WHERE status IN ('interview','offer','rejected') AND last_update >= weekStart
+    DB-->>Engine: response timing rows
 
     Note over Engine,Engine: Step 3: Mathematical Metric Reductions
     Engine->>Engine: Compute emailReplyRate = (replied / sent) * 100
+    Engine->>Engine: Compute dmReplyRate = (dmReplied / dmSent) * 100
+    Engine->>Engine: Compute acceptanceRate = (offersAllTime / submittedAllTime) * 100
     Engine->>Engine: Compute ghostingRate = (ghosted / totalOlder) * 100
-    Engine->>Engine: Assign avgResponseDays = 4.5 baseline
+    Engine->>Engine: Compute avgResponseDays as mean((last_update - applied_at) / 1 day)
 
     Note over Engine,LLM: Step 4: AI Strategic Synthesis
     alt Gemini AI Available (genAI != null)
-        Engine->>LLM: Prompt gemini-1.5-flash with weekly stats & funnel rates
+        Engine->>LLM: Prompt gemini-2.5-flash with weekly stats & funnel rates
         LLM-->>Engine: 3-paragraph executive summary insights
     else Non-AI Fallback (Missing API Key)
         Engine->>Engine: Format deterministic template summary
@@ -91,25 +103,31 @@ sequenceDiagram
   * $\text{weekStart} = \text{now} - 7\text{ days}$ ($\text{toISOString()}$)
   * $\text{fourteenDaysAgo} = \text{now} - 14\text{ days}$ ($\text{toISOString()}$)
 
-#### Exact Sequential Query Tracing & Windows:
-In `metricsEngine.ts:38-48`, the service executes 8 sequential `await` queries against PostgreSQL:
+#### Exact Query Tracing & Windows:
+`metricsEngine.ts` executes a series of `await` count queries plus one timing query:
 
-| Execution Order | Metric Name | Table Sourced | SQL Filter / Criteria | Time Window Covered | Metric Purpose |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| **1** | **`sourcedJobsCount`** | `jobs` | `.gte('created_at', weekStartStr)` | Past 7 Days (`[now-7d, now]`) | Sourcing volume & feed throughput |
-| **2** | **`applicationsSentCount`** | `job_applications` | `.gte('created_at', weekStartStr)` | Past 7 Days (`[now-7d, now]`) | Tailoring & submission activity |
-| **3** | **`responsesReceivedCount`** | `job_applications` | `.eq('status', 'interview').gte('last_update', weekStartStr)` | Past 7 Days (`[now-7d, now]`) | Fresh positive interviewer transitions |
-| **4** | **`interviewsCount`** | `job_applications` | `.eq('status', 'interview')` | **All-Time Active Snapshot** | Current active interview pipeline load |
-| **5** | **`outreachSentCount`** | `email_outreach` | `.eq('status', 'sent').gte('sent_at', weekStartStr)` | Past 7 Days (`sent_at >= weekStart`) | Outbound recruiter outreach volume |
-| **6** | **`outreachRepliedCount`** | `email_outreach` | `.eq('status', 'replied').gte('created_at', weekStartStr)` | Outreach Created in Past 7 Days (`created_at >= weekStart`) | Cohort-filtered recruiter engagement count |
-| **7** | **`totalOlderApps`** | `job_applications` | `.lte('created_at', fourteenDaysAgo.toISOString())` | Created $\ge 14$ days ago | Denominator for ghosting rate |
-| **8** | **`ghostedApps`** | `job_applications` | `.eq('status', 'applied').lte('created_at', fourteenDaysAgo.toISOString())` | Created $\ge 14$ days ago | Unresponsive applications numerator |
+| Metric Name | Table Sourced | SQL Filter / Criteria | Time Window Covered | Metric Purpose |
+| :--- | :--- | :--- | :--- | :--- |
+| **`sourcedJobsCount`** | `jobs` | `.gte('created_at', weekStartStr)` | Past 7 Days (`[now-7d, now]`) | Sourcing volume & feed throughput |
+| **`applicationsSentCount`** | `job_applications` | `.gte('created_at', weekStartStr)` | Past 7 Days (`[now-7d, now]`) | Tailoring & submission activity |
+| **`responsesReceivedCount`** | `job_applications` | `.in('status', ['interview','offer','rejected']).gte('last_update', weekStartStr)` | Past 7 Days | Responses received (any outcome) |
+| **`interviewsCount`** | `job_applications` | `.eq('status', 'interview')` | **All-Time Active Snapshot** | Current active interview pipeline load |
+| **`offersCount`** | `job_applications` | `.eq('status', 'offer').gte('last_update', weekStartStr)` | Past 7 Days | Offers received this week |
+| **`submittedAllTime`** | `job_applications` | `.in('status', ['applied','interview','offer','rejected','no_response'])` | All-Time | Offer-rate denominator |
+| **`offersAllTime`** | `job_applications` | `.eq('status', 'offer')` | All-Time | Offer-rate numerator |
+| **`outreachSentCount`** | `email_outreach` | `.eq('status', 'sent').gte('sent_at', weekStartStr)` | Past 7 Days (`sent_at >= weekStart`) | Outbound recruiter outreach volume |
+| **`outreachRepliedCount`** | `email_outreach` | `.eq('status', 'replied').gte('created_at', weekStartStr)` | Outreach Created in Past 7 Days | Cohort-filtered recruiter engagement count |
+| **`dmSentCount`** | `email_outreach` | `.eq('channel','linkedin_dm').eq('status','sent').gte('sent_at', weekStartStr)` | Past 7 Days | LinkedIn DM volume |
+| **`dmRepliedCount`** | `email_outreach` | `.eq('channel','linkedin_dm').eq('status','replied').gte('created_at', weekStartStr)` | Outreach Created in Past 7 Days | LinkedIn DM reply count |
+| **`totalOlderApps`** | `job_applications` | `.lte('created_at', fourteenDaysAgo.toISOString())` | Created $\ge 14$ days ago | Denominator for ghosting rate |
+| **`ghostedApps`** | `job_applications` | `.eq('status', 'applied').lte('created_at', fourteenDaysAgo.toISOString())` | Created $\ge 14$ days ago | Unresponsive applications numerator |
+| **response timing rows** | `job_applications` | `.in('status', ['interview','offer','rejected']).gte('last_update', weekStartStr).limit(500)` | Past 7 Days | Real average response latency |
 
 > **Architectural Note on `outreachRepliedCount` & Cohort Filtering**:
-> In `metricsEngine.ts:43`, `outreachRepliedCount` filters by `.gte('created_at', weekStartStr)` rather than a reply event timestamp. This occurs because `email_outreach` in `supabase/schema.sql` lacks a dedicated `replied_at` column. Consequently:
+> In `metricsEngine.ts`, `outreachRepliedCount` filters by `.gte('created_at', weekStartStr)` because `email_outreach` has no dedicated `replied_at` column. Consequently:
 > * It measures a **7-day creation cohort** (how many outreach records *created in the past 7 days* currently have `status = 'replied'`).
-> * If a recruiter replies today to an email created 3 weeks ago (`created_at < weekStart`), that reply is **filtered out** of `outreachRepliedCount` for this week.
-> * Calculating `emailReplyRate = (outreachRepliedCount / outreachSentCount) * 100` with this cohort filter avoids mathematical anomalies ($> 100\%$ reply rates when low weekly send volume meets lagged replies), but introduces right-censoring lag on newly created campaigns. In Section 5, we specify adding `replied_at` and migrating conversion tracking to a mature cohort baseline.
+> * A reply today to an email created 3 weeks ago is filtered out of this week's count.
+> * Using this cohort filter avoids $> 100\%$ reply rates when low weekly send volume meets lagged replies, but introduces right-censoring lag. Adding `replied_at` would allow event-window measurement.
 
 ---
 
@@ -123,14 +141,21 @@ In `metricsEngine.ts:38-48`, the service executes 8 sequential `await` queries a
    Calculates the percentage of applications older than 14 days that remain stalled in `'applied'` status:
    $$\text{ghostingRate} = \begin{cases} \text{Number}\left(\left(\frac{\text{ghostedApps}}{\text{totalOlderApps}} \times 100\right)\text{.toFixed(1)}\right) & \text{if } \text{totalOlderApps} > 0 \\ 0 & \text{if } \text{totalOlderApps} = 0 \end{cases}$$
 
-3. **Average Response Latency Baseline (`avgResponseDays`)**:
-   * Constant baseline: `const avgResponseDays = 4.5;` representing standard industry latency between application and first contact.
+3. **Average Response Latency (`avgResponseDays`)**:
+   * Computed from responded applications in the window (`interview`, `offer`, `rejected`):
+     $$\text{avgResponseDays} = \frac{1}{N}\sum_{i=1}^{N} \frac{\text{last\_update}_i - (\text{date\_applied}_i \ \text{or} \ \text{created\_at}_i)}{1\text{ day}}$$
+   * Durations outside `[0, 365]` days are discarded as bad data. When no responses exist, the value is `0` and the bot renders `no responses yet` rather than a fabricated baseline.
+4. **Offer / Acceptance Rate (`acceptanceRate`)**:
+   $$\text{acceptanceRate} = \frac{\text{offersAllTime}}{\text{submittedAllTime}} \times 100$$
+   * Zero when `submittedAllTime = 0`.
+5. **LinkedIn DM Reply Rate (`dmReplyRate`)**:
+   * Same cohort logic as email replies, scoped to `channel = 'linkedin_dm'`.
 
 ---
 
 ### Step 4: AI Strategic Synthesis & Degradation States
 
-* **Executing Component**: `metricsEngine.ts` calling `gemini-1.5-flash`.
+* **Executing Component**: `metricsEngine.ts` calling `gemini-2.5-flash`.
 
 #### Path A: Gemini AI Available (`genAI != null`)
 * Sends prompt with computed weekly numbers, requesting a 3-paragraph executive coaching summary (150 words max) highlighting traction, funnel velocity, and actionable advice.
@@ -139,7 +164,7 @@ In `metricsEngine.ts:38-48`, the service executes 8 sequential `await` queries a
 #### Path B: Non-AI Fallback (`!genAI`, Missing API Key)
 * Formats a deterministic template string directly injecting the computed metrics:
   ```text
-  This week you sourced <sourcedJobsCount> jobs, submitted <applicationsSentCount> applications, and sent <outreachSentCount> cold emails with a <emailReplyRate>% reply rate. Average time to response: 4.5 days. Ghosting rate: <ghostingRate>%. Keep building momentum!
+  This week you sourced <sourcedJobsCount> jobs, submitted <applicationsSentCount> applications, and sent <outreachSentCount> cold emails with a <emailReplyRate>% reply rate. Average time to response: <avgResponseDays> days (or "no responses yet"). Ghosting rate: <ghostingRate>%. Keep building momentum!
   ```
 
 #### Path C: AI Runtime Error (API Rate Limit, Timeout, Network Drop)
@@ -169,7 +194,10 @@ In `metricsEngine.ts:38-48`, the service executes 8 sequential `await` queries a
       applications_count: applicationsSentCount || 0,
       responses_count: responsesReceivedCount || 0,
       interviews_count: interviewsCount || 0,
+      offers_count: offersCount || 0,
       email_reply_rate: emailReplyRate,
+      dm_reply_rate: dmReplyRate,
+      acceptance_rate: acceptanceRate,
       ai_insights_summary: aiInsights
     },
     { onConflict: 'category,week_start' }
@@ -193,7 +221,9 @@ The bot renders the finalized Markdown message to Telegram (e.g. with 1 reply ou
 • Recruiter Cold Emails Sent: 4
 • Cold Email Reply Rate: 25%
 • Active Interviews: 2
-• Avg Response Latency: 4.5 days
+• Offers This Week: 0
+• Offer Rate (all-time): 12.5%
+• Avg Response Latency: 3.2 days
 • Ghosting Rate (>14d): 16.7%
 
 💡 AI Insights & Strategic Synthesis:
@@ -201,6 +231,8 @@ Your application velocity remained strong this week with 6 new submissions focus
 
 With 2 active interviews in flight, prioritize interview preparation using /prep. Consider re-engaging the 16.7% ghosted applications with follow-up sequences.
 ```
+
+> If no responded applications exist, the bot renders `Avg Response Latency: no responses yet`.
 
 ---
 
@@ -210,14 +242,15 @@ When the system is run in a fresh deployment or during a week with zero activity
 
 1. **Query Counts**:
    * `sourcedJobsCount = 0`, `applicationsSentCount = 0`, `responsesReceivedCount = 0`
-   * `interviewsCount = 0`, `outreachSentCount = 0`, `outreachRepliedCount = 0`
+   * `interviewsCount = 0`, `offersCount = 0`, `submittedAllTime = 0`, `offersAllTime = 0`
+   * `outreachSentCount = 0`, `outreachRepliedCount = 0`, `dmSentCount = 0`, `dmRepliedCount = 0`
    * `totalOlderApps = 0`, `ghostedApps = 0`
 2. **Safe Mathematical Reductions**:
-   * `emailReplyRate = 0` (zero division prevented by `outreachSentCount > 0` guard).
-   * `ghostingRate = 0` (zero division prevented by `totalOlderApps > 0` guard).
-   * `avgResponseDays = 4.5` (static baseline constant).
+   * `emailReplyRate = 0`, `dmReplyRate = 0`, `acceptanceRate = 0` (zero-division guards).
+   * `ghostingRate = 0` (zero-division guard on `totalOlderApps`).
+   * `avgResponseDays = 0` (no responded applications) and the bot renders `no responses yet`.
 3. **Persisted Record in `metrics` Table**:
-   * `applications_count: 0`, `responses_count: 0`, `interviews_count: 0`, `email_reply_rate: 0.00`.
+   * `applications_count: 0`, `responses_count: 0`, `interviews_count: 0`, `offers_count: 0`, `email_reply_rate: 0`, `dm_reply_rate: 0`, `acceptance_rate: 0`.
 4. **Delivered Output Across Degradation States**:
    * **When Gemini AI is active (`genAI != null`)**: The bot delivers dynamic LLM synthesis reflecting the zero-metric stats (e.g., encouraging the user to initiate job sourcing with `/fetch_jobs` and outreach with `/outreach`).
    * **When `GEMINI_API_KEY` is missing (`!genAI`)**: The bot delivers the deterministic fallback template:
@@ -231,11 +264,13 @@ When the system is run in a fresh deployment or during a week with zero activity
      • Recruiter Cold Emails Sent: 0
      • Cold Email Reply Rate: 0%
      • Active Interviews: 0
-     • Avg Response Latency: 4.5 days
+     • Offers This Week: 0
+     • Offer Rate (all-time): 0%
+     • Avg Response Latency: no responses yet
      • Ghosting Rate (>14d): 0%
 
      💡 AI Insights & Strategic Synthesis:
-     This week you sourced 0 jobs, submitted 0 applications, and sent 0 cold emails with a 0% reply rate. Average time to response: 4.5 days. Ghosting rate: 0%. Keep building momentum!
+     This week you sourced 0 jobs, submitted 0 applications, and sent 0 cold emails with a 0% reply rate. Average time to response: no responses yet. Ghosting rate: 0%. Keep building momentum!
      ```
    * **When Gemini throws at runtime (catch block)**: The summary block renders:
      ```text
@@ -250,8 +285,8 @@ When the system is run in a fresh deployment or during a week with zero activity
 | Stage | Sourced Component / Table | Target Consumer | Input Contract | Output Contract |
 | :--- | :--- | :--- | :--- | :--- |
 | **1. Request** | Telegram Client | `bot/index.ts` | `/report` slash command | Calls `computeWeeklyMetrics()` |
-| **2. Aggregation** | `jobs`, `job_applications`, `email_outreach` | `metricsEngine.ts` | 8 sequential `await` queries with timestamp & status filters | Raw numerical counts array |
-| **3. Metric Reduction** | In-Memory Calculations | `metricsEngine.ts` | Raw counts | `emailReplyRate: number`, `ghostingRate: number`, `avgResponseDays: 4.5` |
-| **4. AI Synthesis** | `metricsEngine.ts` & `gemini-1.5-flash` | In-Memory Object | Calculated metrics payload | 3-paragraph executive narrative string |
+| **2. Aggregation** | `jobs`, `job_applications`, `email_outreach` | `metricsEngine.ts` | Count queries plus one response-timing query, with timestamp & status filters | Raw numerical counts and timing rows |
+| **3. Metric Reduction** | In-Memory Calculations | `metricsEngine.ts` | Raw counts and timing rows | `emailReplyRate`, `dmReplyRate`, `acceptanceRate`, `ghostingRate`, `avgResponseDays` (0 when no responses) |
+| **4. AI Synthesis** | `metricsEngine.ts` & `gemini-2.5-flash` | In-Memory Object | Calculated metrics payload | 3-paragraph executive narrative string |
 | **5. Rollup Storage** | `metricsEngine.ts` | `metrics` PostgreSQL table | Category `'job'` and computed weekly stats | Upserted row in `metrics` table (`UNIQUE(category, week_start)`) |
 | **6. Delivery** | `metricsEngine.ts` | Telegram Client | `WeeklyMetricsReport` object | Formatted Markdown summary with activity breakdown and strategic guidance |

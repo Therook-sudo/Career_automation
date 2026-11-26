@@ -1,13 +1,7 @@
-import { GoogleGenerativeAI } from '@google/generative-ai';
-import dotenv from 'dotenv';
 import { supabase } from '../lib/supabase';
+import { genAI, generateText, parseJsonResponse } from '../lib/gemini';
 import { Task } from '../types/database';
 import { getBaseProfile } from './aiTailor';
-
-dotenv.config();
-
-const apiKey = process.env.GEMINI_API_KEY || '';
-const genAI = apiKey ? new GoogleGenerativeAI(apiKey) : null;
 
 export interface ChecklistTask {
   description: string;
@@ -15,11 +9,22 @@ export interface ChecklistTask {
   priority: 'low' | 'medium' | 'high' | 'urgent';
 }
 
+const VALID_PRIORITIES = new Set(['low', 'medium', 'high', 'urgent']);
+
+function normalizePriority(value: unknown): ChecklistTask['priority'] {
+  const priority = String(value || '').toLowerCase();
+  return VALID_PRIORITIES.has(priority) ? (priority as ChecklistTask['priority']) : 'medium';
+}
+
 /**
- * AI Checklist & Requirement Parser for MSc Programmes & Scholarships
+ * AI Checklist & Requirement Parser for MSc Programmes & Scholarships.
  */
 export async function generateScholarshipChecklist(programmeId: string): Promise<Task[]> {
-  const { data: programme, error } = await supabase.from('programmes').select('*').eq('id', programmeId).single();
+  const { data: programme, error } = await supabase
+    .from('programmes')
+    .select('*')
+    .eq('id', programmeId)
+    .single();
   if (error || !programme) {
     throw new Error(`Programme with ID ${programmeId} not found.`);
   }
@@ -27,18 +32,41 @@ export async function generateScholarshipChecklist(programmeId: string): Promise
   const userProfile = await getBaseProfile();
 
   // Create or get scholarship application record
-  let { data: scholApp } = await supabase.from('scholarship_applications').select('id').eq('programme_id', programmeId).single();
+  const { data: existingApp } = await supabase
+    .from('scholarship_applications')
+    .select('id')
+    .eq('programme_id', programmeId)
+    .maybeSingle();
+
+  let scholApp = existingApp;
   if (!scholApp) {
-    const { data: newApp } = await supabase.from('scholarship_applications').insert({
-      programme_id: programmeId,
-      status: 'planning',
-      date_started: new Date().toISOString()
-    }).select().single();
+    const { data: newApp } = await supabase
+      .from('scholarship_applications')
+      .insert({
+        programme_id: programmeId,
+        status: 'planning',
+        date_started: new Date().toISOString()
+      })
+      .select()
+      .single();
     scholApp = newApp;
   }
 
-  const targetDeadline = new Date();
-  targetDeadline.setMonth(targetDeadline.getMonth() + 3); // 90 days default buffer
+  // Prefer the real scholarship deadline when one exists; otherwise use a
+  // three-month planning horizon so tasks are still scheduled.
+  const { data: linkedScholarship } = await supabase
+    .from('scholarships')
+    .select('deadline')
+    .eq('programme_id', programmeId)
+    .not('deadline', 'is', null)
+    .order('deadline', { ascending: true })
+    .limit(1)
+    .maybeSingle();
+
+  const targetDeadline = linkedScholarship?.deadline ? new Date(linkedScholarship.deadline) : new Date();
+  if (!linkedScholarship?.deadline) {
+    targetDeadline.setMonth(targetDeadline.getMonth() + 3);
+  }
 
   let tasksToCreate: ChecklistTask[] = [];
 
@@ -53,8 +81,6 @@ export async function generateScholarshipChecklist(programmeId: string): Promise
       { description: `Submit online application portal form for ${programme.university}`, bufferDaysBeforeDeadline: 7, priority: 'urgent' }
     ];
   } else {
-    const model = genAI.getGenerativeModel({ model: 'gemini-1.5-flash' });
-
     const prompt = `
 You are an expert international academic advisor specializing in MSc Computer Science, Cloud, and Security admissions.
 Extract a step-by-step document preparation checklist for an applicant applying to this MSc programme.
@@ -63,6 +89,7 @@ Programme: ${programme.name}
 University: ${programme.university} (${programme.country})
 Degree & Field: ${programme.degree_level} in ${programme.field}
 Funding: ${programme.is_fully_funded ? 'Fully Funded Scholarship' : programme.tuition_fee}
+Application deadline: ${targetDeadline.toISOString().split('T')[0]}
 
 Candidate Profile:
 ${userProfile?.raw_resume_text || 'BSc Computer Science / DevOps Engineer'}
@@ -78,9 +105,9 @@ Output ONLY a valid JSON array of tasks matching this schema:
 `;
 
     try {
-      const response = await model.generateContent(prompt);
-      const cleanJson = response.response.text().replace(/```json/g, '').replace(/```/g, '').trim();
-      tasksToCreate = JSON.parse(cleanJson);
+      const response = await generateText(prompt, true);
+      const parsed = parseJsonResponse<ChecklistTask[]>(response);
+      tasksToCreate = Array.isArray(parsed) ? parsed : [];
     } catch (err: any) {
       console.error('⚠️ Gemini Checklist extraction error:', err.message);
       tasksToCreate = [
@@ -93,20 +120,28 @@ Output ONLY a valid JSON array of tasks matching this schema:
   // Insert generated tasks into tasks table
   const insertedTasks: Task[] = [];
   for (const item of tasksToCreate) {
-    const dueDate = new Date(targetDeadline);
-    dueDate.setDate(dueDate.getDate() - (item.bufferDaysBeforeDeadline || 15));
+    if (!item?.description) continue;
 
-    const { data: taskData, error: taskError } = await supabase.from('tasks').insert({
-      entity_type: 'scholarship',
-      entity_id: scholApp?.id || programmeId,
-      description: item.description,
-      due_date: dueDate.toISOString(),
-      status: 'pending',
-      priority: item.priority || 'medium'
-    }).select().single();
+    const dueDate = new Date(targetDeadline);
+    dueDate.setDate(dueDate.getDate() - (Number(item.bufferDaysBeforeDeadline) || 15));
+
+    const { data: taskData, error: taskError } = await supabase
+      .from('tasks')
+      .insert({
+        entity_type: 'scholarship',
+        entity_id: scholApp?.id || programmeId,
+        description: item.description,
+        due_date: dueDate.toISOString(),
+        status: 'pending',
+        priority: normalizePriority(item.priority)
+      })
+      .select()
+      .single();
 
     if (!taskError && taskData) {
       insertedTasks.push(taskData as Task);
+    } else if (taskError) {
+      console.error('⚠️ Could not insert checklist task:', taskError.message);
     }
   }
 

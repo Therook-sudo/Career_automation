@@ -1,8 +1,12 @@
 import { supabase } from '../lib/supabase';
-import { Programme, Scholarship } from '../types/database';
+import { Programme } from '../types/database';
 
 /**
- * Featured MSc Programmes focusing on Cloud Engineering, Information Security & CS
+ * Featured MSc Programmes focusing on Cloud Engineering, Information Security & CS.
+ *
+ * These are curated seeds, not a live scrape. Real university deadlines should
+ * be edited in the database (or supplied by a future feed adapter); the seed
+ * deadline is only a planning placeholder.
  */
 const SEED_PROGRAMMES: Array<Omit<Programme, 'id' | 'created_at'>> = [
   {
@@ -56,7 +60,11 @@ const SEED_PROGRAMMES: Array<Omit<Programme, 'id' | 'created_at'>> = [
 ];
 
 /**
- * Seed & Sourcing Engine for Programmes and Scholarships
+ * Seed & sourcing engine for programmes and scholarships.
+ *
+ * Idempotent: programme metadata is refreshed on every run, but an existing
+ * scholarship deadline is preserved so restarts do not keep pushing deadlines
+ * four months into the future.
  */
 export async function runScholarshipSourcingPipeline(): Promise<{ programmesCount: number; scholarshipsCount: number }> {
   console.log('🔄 Running School & Scholarship Sourcing Sweep...');
@@ -65,46 +73,91 @@ export async function runScholarshipSourcingPipeline(): Promise<{ programmesCoun
   let scholInserted = 0;
 
   for (const prog of SEED_PROGRAMMES) {
-    const { data: insertedProg, error } = await supabase.from('programmes').upsert(
-      {
-        name: prog.name,
-        university: prog.university,
+    const { data: insertedProg, error } = await supabase
+      .from('programmes')
+      .upsert(
+        {
+          name: prog.name,
+          university: prog.university,
+          country: prog.country,
+          field: prog.field,
+          degree_level: prog.degree_level,
+          tuition_fee: prog.tuition_fee,
+          is_fully_funded: prog.is_fully_funded,
+          duration: prog.duration,
+          main_link: prog.main_link,
+          notes: prog.notes
+        },
+        { onConflict: 'main_link' }
+      )
+      .select()
+      .single();
+
+    if (error || !insertedProg) {
+      console.error(`⚠️ Could not upsert programme ${prog.name}:`, error?.message);
+      continue;
+    }
+
+    progInserted++;
+
+    if (!prog.is_fully_funded) continue;
+
+    const scholarshipName = `${prog.name} Scholarship`;
+    const applicationLink = prog.main_link;
+
+    const { data: existingScholarship, error: lookupError } = await supabase
+      .from('scholarships')
+      .select('id, deadline')
+      .eq('application_link', applicationLink)
+      .limit(1)
+      .maybeSingle();
+
+    if (lookupError) {
+      console.error(`⚠️ Could not look up scholarship for ${prog.name}:`, lookupError.message);
+      continue;
+    }
+
+    if (existingScholarship) {
+      const { error: updateError } = await supabase
+        .from('scholarships')
+        .update({
+          programme_id: insertedProg.id,
+          name: scholarshipName,
+          provider: prog.university,
+          country: prog.country,
+          coverage: 'Full Tuition + Monthly Stipend (€900 - €1,400) + Travel',
+          eligibility_summary:
+            'BSc in Computer Science / IT / DevOps background, High GPA, English Proficiency (IELTS 6.5+)',
+          tags: ['Erasmus', 'Fully Funded', 'Cloud', 'Security']
+        })
+        .eq('id', existingScholarship.id);
+
+      if (updateError) {
+        console.error(`⚠️ Could not refresh scholarship ${scholarshipName}:`, updateError.message);
+      } else {
+        scholInserted++;
+      }
+    } else {
+      const deadlineDate = new Date();
+      deadlineDate.setMonth(deadlineDate.getMonth() + 4);
+
+      const { error: insertError } = await supabase.from('scholarships').insert({
+        programme_id: insertedProg.id,
+        name: scholarshipName,
+        provider: prog.university,
         country: prog.country,
-        field: prog.field,
-        degree_level: prog.degree_level,
-        tuition_fee: prog.tuition_fee,
-        is_fully_funded: prog.is_fully_funded,
-        duration: prog.duration,
-        main_link: prog.main_link,
-        notes: prog.notes
-      },
-      { onConflict: 'main_link' }
-    ).select().single();
+        coverage: 'Full Tuition + Monthly Stipend (€900 - €1,400) + Travel',
+        eligibility_summary:
+          'BSc in Computer Science / IT / DevOps background, High GPA, English Proficiency (IELTS 6.5+)',
+        deadline: deadlineDate.toISOString(),
+        application_link: applicationLink,
+        tags: ['Erasmus', 'Fully Funded', 'Cloud', 'Security']
+      });
 
-    if (!error && insertedProg) {
-      progInserted++;
-
-      // Create linked scholarship record if fully funded
-      if (prog.is_fully_funded) {
-        const deadlineDate = new Date();
-        deadlineDate.setMonth(deadlineDate.getMonth() + 4); // ~4 months buffer
-
-        const { error: scholError } = await supabase.from('scholarships').upsert(
-          {
-            programme_id: insertedProg.id,
-            name: `${prog.name} Scholarship`,
-            provider: prog.university,
-            country: prog.country,
-            coverage: 'Full Tuition + Monthly Stipend (€900 - €1,400) + Travel',
-            eligibility_summary: 'BSc in Computer Science / IT / DevOps background, High GPA, English Proficiency (IELTS 6.5+)',
-            deadline: deadlineDate.toISOString(),
-            application_link: prog.main_link,
-            tags: ['Erasmus', 'Fully Funded', 'Cloud', 'Security']
-          },
-          { onConflict: 'application_link' }
-        );
-
-        if (!scholError) scholInserted++;
+      if (insertError) {
+        console.error(`⚠️ Could not insert scholarship ${scholarshipName}:`, insertError.message);
+      } else {
+        scholInserted++;
       }
     }
   }

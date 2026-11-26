@@ -1,12 +1,6 @@
-import { GoogleGenerativeAI } from '@google/generative-ai';
-import dotenv from 'dotenv';
 import { supabase } from '../lib/supabase';
+import { genAI, generateText, parseJsonResponse } from '../lib/gemini';
 import { getBaseProfile } from './aiTailor';
-
-dotenv.config();
-
-const apiKey = process.env.GEMINI_API_KEY || '';
-const genAI = apiKey ? new GoogleGenerativeAI(apiKey) : null;
 
 export interface StarStory {
   situation: string;
@@ -23,7 +17,7 @@ export interface InterviewPrepResult {
 }
 
 /**
- * Generates STAR Method Interview Stories & Technical Preparation Guide
+ * Generates STAR Method Interview Stories & Technical Preparation Guide.
  */
 export async function generateInterviewPrep(jobId: string): Promise<InterviewPrepResult> {
   const { data: job, error } = await supabase.from('jobs').select('*').eq('id', jobId).single();
@@ -32,8 +26,9 @@ export async function generateInterviewPrep(jobId: string): Promise<InterviewPre
   }
 
   const userProfile = await getBaseProfile();
-  const candidateName = userProfile?.full_name || 'DevOps Candidate';
-  const rawProfile = userProfile?.raw_resume_text || 'DevOps & Cloud Engineer experienced in Kubernetes, Docker, Terraform, AWS, and CI/CD.';
+  const rawProfile =
+    userProfile?.raw_resume_text ||
+    'DevOps & Cloud Engineer experienced in Kubernetes, Docker, Terraform, AWS, and CI/CD.';
 
   if (!genAI) {
     // Fallback STAR stories
@@ -61,8 +56,6 @@ export async function generateInterviewPrep(jobId: string): Promise<InterviewPre
       ]
     };
   }
-
-  const model = genAI.getGenerativeModel({ model: 'gemini-1.5-flash' });
 
   const prompt = `
 You are an executive DevOps Interview Coach.
@@ -96,9 +89,24 @@ Respond ONLY with valid JSON matching:
 `;
 
   try {
-    const response = await model.generateContent(prompt);
-    const text = response.response.text().replace(/```json/g, '').replace(/```/g, '').trim();
-    return JSON.parse(text);
+    const text = await generateText(prompt, true);
+    const parsed = parseJsonResponse<InterviewPrepResult>(text);
+
+    return {
+      role_title: job.title,
+      company: job.company,
+      star_stories: Array.isArray(parsed.star_stories)
+        ? parsed.star_stories.map((story) => ({
+            situation: String(story?.situation || ''),
+            task: String(story?.task || ''),
+            action: String(story?.action || ''),
+            result: String(story?.result || '')
+          }))
+        : [],
+      technical_questions: Array.isArray(parsed.technical_questions)
+        ? parsed.technical_questions.map(String)
+        : []
+    };
   } catch (err: any) {
     console.error('⚠️ Interview prep generation error:', err.message);
     throw err;

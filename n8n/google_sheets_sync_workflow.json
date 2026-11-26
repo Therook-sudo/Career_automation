@@ -23,7 +23,7 @@
     {
       "parameters": {
         "operation": "executeQuery",
-        "query": "SELECT j.title AS \"Job Title\", j.company AS \"Company\", j.location AS \"Location\", '5/5' AS \"Match Score\", array_to_string(j.tech_stack_tags, ', ') AS \"Matched Skills\", COALESCE(ja.notes, '') AS \"Skill Gaps\", COALESCE(ja.status, j.status) AS \"Status\", COALESCE(ja.date_applied::text, j.created_at::text) AS \"Date Applied\", j.job_url AS \"Job URL\" FROM jobs j LEFT JOIN job_applications ja ON ja.job_id = j.id ORDER BY j.created_at DESC;"
+        "query": "SELECT j.title AS \"Job Title\", j.company AS \"Company\", j.location AS \"Location\", COALESCE(j.match_score::text || '/5', 'Unscored') AS \"Match Score\", COALESCE(NULLIF(array_to_string(j.matched_skills, ', '), ''), '—') AS \"Matched Skills\", COALESCE(NULLIF(array_to_string(j.skill_gaps, ', '), ''), 'None') AS \"Skill Gaps\", COALESCE(j.fit_summary, '') AS \"Fit Summary\", COALESCE(ja.status, j.status) AS \"Status\", COALESCE(ja.date_applied::text, j.created_at::text) AS \"Date Applied\", j.job_url AS \"Job URL\" FROM jobs j LEFT JOIN job_applications ja ON ja.job_id = j.id ORDER BY j.created_at DESC;"
       },
       "name": "1. Query Jobs",
       "type": "n8n-nodes-base.postgres",
@@ -191,8 +191,26 @@
         700,
         740
       ]
+    },
+    {
+      "parameters": {
+        "content": "## Path Pilot — 4-Tab Google Sheets Sync\n\n### Setup\n1. Open each PostgreSQL node and attach a **Postgres credential** pointing at your Supabase database (Session pooler, port 5432).\n2. Open each Google Sheets node and attach a **Google Sheets OAuth2 credential**.\n3. The spreadsheet is matched by name: **Path pilot**. Rename it in all four sync nodes if yours differs.\n4. Create these tabs with row-1 headers:\n\n**Jobs Pipeline**\n`Job Title | Company | Location | Match Score | Matched Skills | Skill Gaps | Fit Summary | Status | Date Applied | Job URL`\n\n**Cold Outreach**\n`Contact Name | Role | Company | Email | Subject | Sequence Step | Status | Scheduled Date | Sent Date`\n\n**Schools & Scholarships**\n`Programme Name | University | Country | Scholarship Name | Coverage | Deadline | Status | Application Link`\n\n**Tasks**\n`Category | Description | Priority | Status | Due Date`\n\nMatch keys: Job URL, Email, Application Link, Description.\nThe workflow runs every 15 minutes and skips empty query results.",
+        "height": 560,
+        "width": 460,
+        "color": 4
+      },
+      "name": "Setup Notes",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -320,
+        160
+      ]
     }
   ],
+  "settings": {
+    "executionOrder": "v1"
+  },
   "connections": {
     "Schedule Trigger (15m)": {
       "main": [

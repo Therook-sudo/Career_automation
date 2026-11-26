@@ -13,16 +13,20 @@ This document defines the formal component ownership contracts, runtime topologi
 * **Owns**:
   * 10 relational tables: `jobs`, `job_applications`, `contacts`, `email_outreach`, `programmes`, `scholarships`, `scholarship_applications`, `tasks`, `metrics`, and `user_profile`.
   * Primary key generation via `uuid_generate_v4()`, foreign-key constraints with `ON DELETE CASCADE` / `SET NULL`.
-  * Performance indexes: `idx_jobs_status`, `idx_jobs_posted_date`, `idx_job_apps_status`, `idx_scholarships_deadline`, `idx_tasks_due_date`, and `idx_email_outreach_status`.
+  * Uniqueness guarantees: `jobs.job_url`, `programmes.main_link`, `job_applications.job_id`, `scholarship_applications.programme_id`.
+  * Performance indexes: `idx_jobs_status`, `idx_jobs_posted_date`, `idx_jobs_last_checked`, `idx_jobs_match_score`, `idx_job_apps_status`, `idx_job_apps_last_update`, `idx_scholarships_deadline`, `idx_tasks_due_date`, `idx_email_outreach_status`, and `idx_email_outreach_provider_id`.
   * PL/pgSQL trigger function `update_updated_at_column()` on `jobs`.
+  * Row Level Security on every table plus the sanitized `dashboard_applications` and `dashboard_outreach` views.
 * **Talks to**:
   * Hosted Supabase PostgreSQL engine.
-  * Node.js microservices via `@supabase/supabase-js` HTTPS REST client.
+  * Node.js microservices via `@supabase/supabase-js` HTTPS REST client (service-role key).
+  * The browser dashboard via the anon key and RLS policies.
   * n8n automation engine via PostgreSQL protocol connection.
 * **Does NOT own**:
   * Application-level data filtering, AI prompt generation, or scraping execution.
 * **Failure Modes & Degradation**:
   * *Database Unreachable / Invalid Credentials*: Supabase client returns an `error` object on query calls. Service functions log the error and return safe fallbacks (empty arrays or default objects); Telegram bot outputs descriptive user-facing warnings (e.g. `"⚠️ Failed to query jobs table"`).
+  * *Older Database Without the Migration*: `supabase/migrations/001_hardening.sql` adds the scoring columns, unique constraints, RLS policies, and dashboard views. Until it runs, dashboard view queries fail and the UI banner names the missing relation.
 
 ---
 
@@ -49,18 +53,23 @@ This document defines the formal component ownership contracts, runtime topologi
 #### B. Scholarship & Programme Sourcing Engine (`src/services/scholarshipFetcher.ts`)
 * **Owns**:
   * Sourcing and seeding European and international MSc programmes (`SEED_PROGRAMMES`) and linked fully-funded scholarships.
-  * Writing programme metadata into `programmes` (`UPSERT` on `main_link`) and scholarship metadata into `scholarships` (`UPSERT` on `application_link`) with dynamic deadlines (`now + 4 months`).
+  * Writing programme metadata into `programmes` (`UPSERT` on `main_link`).
+  * Refreshing scholarship metadata for existing rows while **preserving an existing `deadline`**, so restarts stop pushing real deadlines four months into the future. A `now + 4 months` placeholder is only used when a scholarship row is first inserted.
 * **Talks to**:
   * Supabase Client (`supabase.from('programmes')`, `supabase.from('scholarships')`).
 * **Does NOT own**:
-  * Recurring 6-hour interval execution (this sweep executes **only once at startup** via `setTimeout` and is referenced in `/help` via `/fetch_schools`).
   * Checklist generation (owned by `checklistGenerator.ts`) or SOP drafting (owned by `sopGenerator.ts`).
+* **Trigger Points**:
+  * 5 seconds after startup.
+  * Every 24 hours via `setInterval` (metadata refresh only; deadlines are preserved).
+  * On demand via `/fetch_schools`.
 * **Failure Modes & Degradation**:
-  * *Database Upsert Failure / Startup Rejection*: If a database upsert fails on a programme or scholarship record, the loop suppresses the error and skips incrementing `progInserted`/`scholInserted`; the function completes and returns `{ programmesCount, scholarshipsCount }` with a console log summary. Any unhandled rejection during the startup sweep is caught by `.catch()` in `src/bot/index.ts:560` and logged to console (`console.error('Initial school fetch error:', err)`). No user-facing Telegram notification or bot alert is dispatched.
+  * *Database Upsert Failure*: The loop logs the failing record, skips incrementing `progInserted`/`scholInserted`, and continues with the remaining seeds; the function returns `{ programmesCount, scholarshipsCount }` and logs a summary. Startup/scheduled rejections are caught by `.catch()` in `src/bot/index.ts` and logged as `Initial school fetch error` / `Scheduled school fetch error`. `/fetch_schools` returns a user-facing completion or failure message.
 
 #### C. Job Liveness & Dead Board Prober (`src/services/livenessChecker.ts`)
 * **Owns**:
-  * Performing HTTP `GET` requests against up to 20 listings in `jobs` with `status = 'open'` (`limit(20)`).
+  * Performing HTTP `GET` requests against open listings in rotating batches (default 100 per run, 5 concurrent via `LIVENESS_MAX_JOBS` / `LIVENESS_CONCURRENCY`).
+  * Ordering by `last_checked_at ASC NULLS FIRST` and stamping every probed row, so the same leading batch is not re-checked while other postings wait.
   * Checking response status and body markers (`404`, `410`, `'job is no longer available'`, `'position has been filled'`, `'this job has expired'`) to detect dead listings.
   * Updating dead listings to `status = 'closed'` in the `jobs` table.
 * **Talks to**:
@@ -70,31 +79,33 @@ This document defines the formal component ownership contracts, runtime topologi
   * Deleting job records (only updates `status = 'closed'` to preserve historical tracking).
   * Continuous crawling (invoked once at startup with 5s delay, every 24 hours via `setInterval` in `src/bot/index.ts`, or on demand via `/check_liveness`).
 * **Failure Modes & Degradation**:
-  * *Network Timeout / Connection Refused / 5xx Server Errors*: Non-404 network failures and timeouts are caught and ignored without marking the job closed, preserving the `open` status to avoid false-positive closures on temporary network blips.
+  * *Network Timeout / Connection Refused / 5xx Server Errors*: Non-404 network failures and timeouts are caught and ignored without marking the job closed, preserving the `open` status to avoid false-positive closures on temporary network blips. `last_checked_at` is still stamped so the row rotates to the back of the queue.
 
 ---
 
-### 2.3 AI Orchestration Engine (`gemini-1.5-flash`)
+### 2.3 AI Orchestration Engine (`gemini-2.5-flash`)
 
-All AI services instantiate `GoogleGenerativeAI({ model: 'gemini-1.5-flash' })` with deterministic prompt guardrails.
+All AI services share `src/lib/gemini.ts`, which reads `GEMINI_MODEL` (default `gemini-2.5-flash`), retries once, requests `application/json` for structured outputs, and centralizes JSON parsing.
 
 #### A. Job Fit Evaluator (`src/services/jobEvaluator.ts`)
 * **Owns**:
   * Computing 1–5 Star match scores, matched skills, skill gaps, red flags, and fit summaries between `user_profile` candidate skills and target `jobs` listing.
+  * Persisting the result to `jobs.match_score`, `matched_skills`, `skill_gaps`, `red_flags`, `fit_summary`, and `evaluated_at`.
 * **Talks to**:
-  * Google Gemini API (`gemini-1.5-flash`), Supabase Client (`user_profile`, `jobs`).
+  * Google Gemini API (`gemini-2.5-flash`), Supabase Client (`user_profile`, `jobs`).
 * **Does NOT own**:
   * Updating baseline candidate resume text (owned by `user_profile`).
 * **Failure Modes & Degradation**:
-  * *Missing `GEMINI_API_KEY` (`!genAI`)*: Evaluates candidate skills against `job.tech_stack_tags`, computing rule-based score `score = Math.min(5, Math.max(1, Math.round((matched.length / (requiredTags.length || 1)) * 5)))`, returning `{ match_score: score || 4, matched_skills: matched.length ? matched : ['Kubernetes', 'Docker', 'AWS'], skill_gaps: gaps, red_flags: [], fit_summary: 'Strong alignment on core DevOps & Cloud infrastructure stack.' }`.
-  * *Gemini Runtime Error / JSON Parse Error*: Catches error, logs `console.error('⚠️ Job evaluation error:', err.message)`, and returns fallback object `{ match_score: 4, matched_skills: job.tech_stack_tags || ['Kubernetes', 'Docker'], skill_gaps: [], red_flags: [], fit_summary: 'DevOps & Cloud alignment.' }`.
+  * *Cached Score*: If `match_score` and `evaluated_at` are present and under seven days old, the persisted evaluation is returned without an API call unless `force = true`.
+  * *Missing `GEMINI_API_KEY` (`!genAI`)*: Evaluates candidate skills against `job.tech_stack_tags`, computing rule-based score `score = Math.min(5, Math.max(1, Math.round((matched.length / (requiredTags.length || 1)) * 5)))`, returning the matched/gap arrays and a fallback summary; the result is persisted.
+  * *Gemini Runtime Error / JSON Parse Error*: Catches error, logs `console.error('⚠️ Job evaluation error:', err.message)`, returns a neutral 3-star fallback with a red flag noting the failure, and persists it.
 
 #### B. Resume Tailoring Engine (`src/services/aiTailor.ts`)
 * **Owns**:
   * Generating tailored 3-sentence summary, aligned keywords, and customized bullet points for target `job_id`.
   * Inserting/updating `job_applications` record with initial status `planning`, `application_channel: 'portal'`, and `date_applied: new Date().toISOString()`.
 * **Talks to**:
-  * Google Gemini API (`gemini-1.5-flash`), Supabase Client (`user_profile`, `jobs`, `job_applications`).
+  * Google Gemini API (`gemini-2.5-flash`), Supabase Client (`user_profile`, `jobs`, `job_applications`).
 * **Does NOT own**:
   * Physical PDF/DOCX rendering or export.
 * **Failure Modes & Degradation**:
@@ -105,7 +116,7 @@ All AI services instantiate `GoogleGenerativeAI({ model: 'gemini-1.5-flash' })` 
 * **Owns**:
   * Synthesizing structured Situation-Task-Action-Result stories and 3 high-probability technical interview questions for target role.
 * **Talks to**:
-  * Google Gemini API (`gemini-1.5-flash`), Supabase Client (`jobs`, `user_profile`).
+  * Google Gemini API (`gemini-2.5-flash`), Supabase Client (`jobs`, `user_profile`).
 * **Does NOT own**:
   * Application tracking or state mutation.
 * **Failure Modes & Degradation**:
@@ -116,7 +127,7 @@ All AI services instantiate `GoogleGenerativeAI({ model: 'gemini-1.5-flash' })` 
 * **Owns**:
   * Generating grounded 60–120 word portal form answers matching candidate cloud experience to custom questions.
 * **Talks to**:
-  * Google Gemini API (`gemini-1.5-flash`), Supabase Client (`jobs`, `user_profile`).
+  * Google Gemini API (`gemini-2.5-flash`), Supabase Client (`jobs`, `user_profile`).
 * **Does NOT own**:
   * Automated form submission into third-party applicant portals.
 * **Failure Modes & Degradation**:
@@ -125,10 +136,10 @@ All AI services instantiate `GoogleGenerativeAI({ model: 'gemini-1.5-flash' })` 
 
 #### E. Document Checklist Generator (`src/services/checklistGenerator.ts`)
 * **Owns**:
-  * Extracting required admission items from programme notes, calculating due dates based on buffer days before deadline (`now + 3 months`), and inserting structured tasks into `tasks` table with `status: 'pending'`.
-  * Creating/getting `scholarship_applications` record with initial status `planning`.
+  * Extracting required admission items from programme notes, calculating due dates backwards from the linked scholarship deadline (or `now + 3 months` when no deadline exists), and inserting structured tasks into `tasks` table with `status: 'pending'`.
+  * Creating/getting `scholarship_applications` record with initial status `planning` (one per programme, enforced by a unique constraint).
 * **Talks to**:
-  * Google Gemini API (`gemini-1.5-flash`), Supabase Client (`programmes`, `scholarship_applications`, `tasks`, `user_profile`).
+  * Google Gemini API (`gemini-2.5-flash`), Supabase Client (`programmes`, `scholarship_applications`, `tasks`, `user_profile`).
 * **Does NOT own**:
   * Proactive background push reminders (tasks are stored in the database and queried on-demand via `/tasks`).
 * **Failure Modes & Degradation**:
@@ -140,7 +151,7 @@ All AI services instantiate `GoogleGenerativeAI({ model: 'gemini-1.5-flash' })` 
   * Drafting 500–700 word academic SOPs connecting DevOps experience to university curriculum.
   * Saving drafted SOP in `scholarship_applications.sop_draft` (with `status: 'planning'`).
 * **Talks to**:
-  * Google Gemini API (`gemini-1.5-flash`), Supabase Client (`programmes`, `user_profile`, `scholarship_applications`).
+  * Google Gemini API (`gemini-2.5-flash`), Supabase Client (`programmes`, `user_profile`, `scholarship_applications`).
 * **Does NOT own**:
   * University application submission.
 * **Failure Modes & Degradation**:
@@ -149,18 +160,19 @@ All AI services instantiate `GoogleGenerativeAI({ model: 'gemini-1.5-flash' })` 
 
 #### G. Weekly Metrics & Velocity Engine (`src/services/metricsEngine.ts`)
 * **Owns**:
-  * Aggregating 7-day funnel metrics: sourced jobs count (`gte('created_at', weekStart)`), applications count, responses count (`status = 'interview'`), active interviews count, outreach sent count (`status = 'sent'`), and email reply rate.
+  * Aggregating 7-day funnel metrics: sourced jobs count (`gte('created_at', weekStart)`), applications count, response count (`status IN ('interview','offer','rejected')`), active interviews, offers this week, outreach sent/replied counts, DM reply rate, and offer rate.
   * Calculating ghosting rate as the percentage of `job_applications` older than 14 days still marked `applied`.
-  * Reporting baseline average response latency (constant `avgResponseDays = 4.5`).
+  * Calculating **real average response latency** from `job_applications.date_applied`/`created_at` to `last_update` for responded applications (0 / "no responses yet" when none exist).
   * Calling Gemini AI to produce strategic synthesis and insights summary.
   * Persisting weekly rollups into `metrics` table (`UNIQUE(category, week_start)`).
 * **Talks to**:
-  * Google Gemini API (`gemini-1.5-flash`), Supabase Client (`jobs`, `job_applications`, `email_outreach`, `metrics`).
+  * Google Gemini API (`gemini-2.5-flash`), Supabase Client (`jobs`, `job_applications`, `email_outreach`, `metrics`).
 * **Does NOT own**:
   * Daily scheduled task reminders.
 * **Failure Modes & Degradation**:
-  * *Missing `GEMINI_API_KEY` (`!genAI`)*: Formats deterministic metrics template string with counts, reply rate, 4.5d response latency, and ghosting rate; upserts record to `metrics`.
+  * *Missing `GEMINI_API_KEY` (`!genAI`)*: Formats deterministic metrics template string with counts, reply rate, real latency (or "no responses yet"), and ghosting rate; upserts record to `metrics`.
   * *Gemini Synthesis Failure*: Catches error, logs `console.error('⚠️ Gemini Metrics digest error:', err.message)`, sets summary to concise numerical activity string, and completes upsert into `metrics` table.
+  * *No Response Data*: `avgResponseDays = 0` and the bot renders "no responses yet" rather than a fabricated baseline.
 
 ---
 
@@ -169,27 +181,35 @@ All AI services instantiate `GoogleGenerativeAI({ model: 'gemini-1.5-flash' })` 
 #### A. Recruiter Lead Discovery (`src/services/leadFinder.ts`)
 * **Owns**:
   * Proposing hiring manager / technical recruiter contact profiles based on target company.
-  * Inserting or reusing records in `contacts` table (`name`, `role_title`, `company`, `email`, `confidence_score: 0.85`, `source: 'Automated Lead Finder'`).
+  * Reusing an existing `contacts` row, or inserting a proposed contact with `email: null`, `confidence_score: 0.2`, and `source: 'Proposed (unverified)'` when no verified address is supplied.
+  * Upgrading an existing contact to `email`, `confidence_score: 1.0`, `source: 'Manual verification'` when `/outreach <job_id> <email>` supplies one.
 * **Talks to**:
   * Supabase Client (`contacts`).
 * **Does NOT own**:
   * Email sequence scheduling or dispatch.
+  * Email-address discovery/guessing. It never fabricates `recruiting@<company>.com` because bounces damage sender reputation.
 * **Failure Modes & Degradation**:
   * *Database Error*: Throws `Error('Failed to create contact for company <company>')`, caught and reported by `/outreach` command handler.
+  * *No Verified Email*: `/outreach` reports the proposed contact and asks for a verified address; nothing is scheduled.
 
 #### B. Outreach Email Service (`src/services/emailOutreach.ts`)
 * **Owns**:
   * `draftPersonalizedEmail`: Generates cold email draft via Gemini AI or 4-stage fallback templates (Stage 1: initial outreach, Stage 2: short reminder, Stage 3: value-add project link, Stage 4: breakup email).
-  * `scheduleOutreachEmail`: Inserts an outreach record into `email_outreach` with `status: 'scheduled'`, `channel: 'email'`, and `follow_up_sequence_id: sequenceStage` (invoked by `/outreach` command).
-  * `sendOutreachEmail`: Helper method to dispatch emails via Resend API using `OUTREACH_SENDER_EMAIL` (default `'onboarding@resend.dev'`), updating status to `'sent'` on success or `'bounced'` on error.
-  * `cancelSequenceOnReply`: Helper method to update pending records for a contact to `status: 'cancelled'`.
+  * `scheduleOutreachEmail`: Inserts an outreach record into `email_outreach` with `status: 'scheduled'`, `channel: 'email'`, and `follow_up_sequence_id: sequenceStage` (invoked by `/outreach` command and by follow-up scheduling).
+  * `sendOutreachEmail`: Dispatches via Resend API using `OUTREACH_SENDER_EMAIL` (default `'onboarding@resend.dev'`), stores `provider_message_id`, and transitions status to `'sent'` or `'bounced'`.
+  * `processScheduledOutreach`: Background dispatcher that selects due `scheduled` emails (`send_at <= now`), enforces `OUTREACH_DAILY_CAP` (default 15), sends up to `OUTREACH_BATCH_SIZE` (default 10), and queues the next stage with delays 2/3/5 days after stages 1/2/3.
+  * `cancelSequenceOnReply`: Updates pending records for a contact to `status: 'cancelled'` and marks sent outreach as `replied`.
+  * `listPendingOutreach`: Read model for `/outreach_pending`.
 * **Talks to**:
-  * Google Gemini API (`gemini-1.5-flash`), Resend API, Supabase Client (`email_outreach`, `contacts`, `jobs`, `user_profile`).
-* **Does NOT own (Explicit Boundary)**:
-  * Automated background dispatch daemon or external inbound webhook receiver (the codebase schedules Stage 1 records upon `/outreach`; `sendOutreachEmail` and `cancelSequenceOnReply` are defined service functions with no active background scheduler or webhook daemon wired in runtime).
+  * Google Gemini API (`gemini-2.5-flash`), Resend API, Supabase Client (`email_outreach`, `contacts`, `jobs`, `user_profile`).
+* **Does NOT own**:
+  * Inbound reply detection itself. `src/services/outreachWebhook.ts` exposes `POST /webhooks/outreach`, verifies `OUTREACH_WEBHOOK_SECRET`, and calls this service on reply/bounce events.
 * **Failure Modes & Degradation**:
-  * *Missing `RESEND_API_KEY` (`!resend`)*: Simulates email send and transitions status to `'sent'` with console warning.
-  * *Resend API Error*: Transitions status to `'bounced'` in `email_outreach`.
+  * *Missing `RESEND_API_KEY`*: In development, simulates a send and transitions status to `'sent'`; in production (`NODE_ENV=production`), logs an error and leaves the record scheduled rather than pretending it was delivered.
+  * *Invalid Recipient*: Marks the record `'bounced'` instead of sending to `test@example.com`.
+  * *Resend API Error / `sendError`*: Transitions status to `'bounced'` in `email_outreach`; no automatic retry.
+  * *Daily Cap Reached*: Skips dispatch for the rest of the UTC day; due records remain `'scheduled'`.
+  * *Duplicate Follow-Up*: `scheduleNextFollowUp` checks for an existing stage before inserting.
 
 ---
 
@@ -197,32 +217,41 @@ All AI services instantiate `GoogleGenerativeAI({ model: 'gemini-1.5-flash' })` 
 
 #### A. Telegraf Telegram Bot Worker (`src/bot/index.ts`)
 * **Owns**:
-  * Private user authorization middleware (`TELEGRAM_ALLOWED_USER_ID`).
-  * Startup sweeps (runs `runJobSourcingPipeline`, `runScholarshipSourcingPipeline`, `checkJobsLiveness` after 5-second initial delay).
-  * Recurring schedulers: `setInterval` for job sourcing (every 6 hours) and `setInterval` for liveness checks (every 24 hours).
-  * Command dispatch and text message listeners.
+  * Private user authorization middleware (`TELEGRAM_ALLOWED_USER_ID`). The bot refuses to start if the variable is missing.
+  * Startup sweeps (runs `runJobSourcingPipeline`, `runScholarshipSourcingPipeline`, `checkJobsLiveness`, and `processScheduledOutreach` after a 5-second initial delay).
+  * Recurring schedulers: job sourcing every 6 hours, liveness checks every 24 hours, programme metadata refresh every 24 hours, and the outreach dispatcher every 5 minutes.
+  * Starts the inbound outreach webhook server when `OUTREACH_WEBHOOK_SECRET` is set.
+  * Command dispatch and text message listeners, with Markdown escaping for dynamic content.
 * **Talks to**:
   * Telegram Bot API (Long Polling via `bot.launch()`), Internal services in `src/services/`, Supabase Client.
 * **Does NOT own**:
   * Web dashboard rendering or n8n workflow execution.
 * **Failure Modes & Degradation**:
+  * *Missing Telegram Bot Token / Allowed User ID*: Exits at startup with a clear error instead of exposing an open bot.
   * *Telegram 409 Conflict*: Process terminates; Docker daemon automatically restarts container.
+  * *Unhandled Handler Error*: `bot.catch` logs the error and sends a generic failure message.
 
 #### B. Web Dashboard (`dashboard/index.html` on Nginx `:8080`)
 * **Owns**:
-  * Client-side visual Kanban board (`Planning`, `Applied`, `Interviewing`, `Offers`) and data tables for MSc programmes and outreach records.
+  * Client-side visual Kanban board (`Planning`, `Applied`, `Interviewing`, `Offers/Closed`) and data tables for MSc programmes and outreach records.
+  * Rendering application status from the `dashboard_applications` view (not `jobs.status`), AI match scores, skill gaps, and fit summaries.
+  * Reading configuration from `window.__PIPELINE_CONFIG__` in `config.js`, generated at container start from `SUPABASE_URL` and `SUPABASE_ANON_KEY`.
+  * HTML-escaping every dynamic value before inserting it into the DOM.
 * **Talks to**:
-  * Supabase REST API via `@supabase/supabase-js` browser client.
+  * Supabase REST API via `@supabase/supabase-js` browser client, using the anon key and RLS-protected tables/views.
 * **Does NOT own**:
   * Backend AI dispatch or automated background syncing.
+  * Access to CV text, contact emails, email bodies, tailored summaries, tasks, or metrics.
 * **Failure Modes & Degradation**:
-  * *Static Placeholder Configuration & Failed Fetch Path*: The frontend ships with static placeholder configuration (`SUPABASE_URL = "https://YOUR_SUPABASE_PROJECT_ID.supabase.co"` and `SUPABASE_ANON_KEY = "YOUR_SUPABASE_ANON_KEY"`). Because the initialization check `SUPABASE_URL.includes("supabase.co")` (`dashboard/index.html:158`) is a simple substring match, it evaluates to `true` on the placeholder string and instantiates `supabaseClient`. When `refreshData()` executes (line 171), the `if (!supabaseClient)` guard does not fire; queries are dispatched against the unresolvable placeholder host. Because `@supabase/supabase-js` resolves failed network requests with `{ data: null, error }` rather than rejecting, the subsequent truthy guards (`if (jobs)`, `if (programmes)`, `if (outreach)`) evaluate to `false` and skip DOM rendering. The page remains indefinitely in its initial static state (stat counters display `'0'`, and tables show `"Loading programmes..."` / `"Loading outreach history..."`) without throwing uncaught exceptions or presenting UI error modals.
+  * *Missing/Placeholder Configuration*: If `config.js` is absent or still contains `YOUR_...`, the dashboard shows a visible configuration banner instead of silently querying a placeholder host.
+  * *Query Failure*: Supabase resolves failed requests with `{ data, error }`; the dashboard shows the error messages in the banner and renders whatever data succeeded.
+  * *Missing Tables/Views*: If the hardening migration has not been run, `dashboard_applications` / `dashboard_outreach` queries fail and the banner identifies the missing relation.
 
 #### C. n8n Automation Engine (`n8n/google_sheets_sync_workflow.json` on `:5678`)
 * **Owns**:
   * 15-minute recurring cron schedule.
   * Executing 4 parallel database query branches and syncing rows to Google Sheets `Path pilot`:
-    * Branch 1: `Jobs Pipeline` (matched on `Job URL`)
+    * Branch 1: `Jobs Pipeline` (matched on `Job URL`; exports real `match_score`, `matched_skills`, `skill_gaps`, `fit_summary`)
     * Branch 2: `Cold Outreach` (matched on `Email`)
     * Branch 3: `Schools & Scholarships` (matched on `Application Link`)
     * Branch 4: `Tasks` (matched on `Description`)
@@ -232,6 +261,7 @@ All AI services instantiate `GoogleGenerativeAI({ model: 'gemini-1.5-flash' })` 
   * Job scraping or AI prompt generation.
 * **Failure Modes & Degradation**:
   * *Empty Tables*: Downstream append node is skipped when query returns 0 rows, preventing blank row writes.
+  * *Missing Credentials*: The exported workflow intentionally contains no credentials; attach Postgres and Google Sheets credentials after import (setup note embedded in the workflow).
 
 ---
 
@@ -241,12 +271,15 @@ The system is deployed on a Contabo Linux VPS using Docker Compose alongside exi
 
 | Container Name | Base Image | Port Mapping | Bound Host Interface | Purpose |
 | :--- | :--- | :--- | :--- | :--- |
-| `pipeline_bot` | `node:22-alpine` | None (Internal) | N/A | Telegram Bot Worker & Schedulers |
-| `pipeline_dashboard`| `nginx:alpine` | `8080:80` | `127.0.0.1:8080` | Static Web Kanban Dashboard |
+| `pipeline_bot` | `node:22-alpine` | `3001:3001` | `127.0.0.1:3001` | Telegram Bot Worker, schedulers, and inbound outreach webhook |
+| `pipeline_dashboard`| `nginx:alpine` (built from `dashboard/Dockerfile`) | `8080:80` | `127.0.0.1:8080` | Static Web Kanban Dashboard |
 | `n8n_pipeline` | `docker.n8n.io/n8nio/n8n:latest` | `5678:5678` | `127.0.0.1:5678` | 4-Branch Google Sheets Sync Engine |
 
-* Host Nginx terminates SSL via Certbot (Let's Encrypt) and proxies `pipeline.therook.xyz` to `127.0.0.1:8080` and `n8n.therook.xyz` to `127.0.0.1:5678`.
-* Environment variables (`SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, `TELEGRAM_BOT_TOKEN`, `GEMINI_API_KEY`, `RESEND_API_KEY`) are injected via `.env` deployed by GitHub Actions (`.github/workflows/deploy.yml`).
+* Host Nginx terminates SSL via Certbot (Let's Encrypt) and proxies `pipeline.therook.xyz` to `127.0.0.1:8080` and `n8n.therook.xyz` to `127.0.0.1:5678`. The outreach webhook (`POST /webhooks/outreach`, `GET /health`) listens on `127.0.0.1:3001` and is only reachable externally if you add a proxy rule.
+* The bot container runs as the non-root `node` user, installs production dependencies with `npm ci --omit=dev`, and copies `config/` (mounted read-only in Compose) so `config/google_alerts.txt` can be edited without a rebuild.
+* The dashboard container generates `config.js` at startup from `SUPABASE_URL` and `SUPABASE_ANON_KEY`; it fails fast if either is missing and never receives the service-role key.
+* Environment variables (`SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, `SUPABASE_ANON_KEY`, `TELEGRAM_BOT_TOKEN`, `TELEGRAM_ALLOWED_USER_ID`, `GEMINI_API_KEY`, `RESEND_API_KEY`, `OUTREACH_WEBHOOK_SECRET`) are injected via `.env` deployed by GitHub Actions (`.github/workflows/deploy.yml`).
+* CI (`.github/workflows/deploy.yml`) type-checks and builds the project, validates the n8n JSON, then deploys only on pushes to `main` (or manual dispatch).
 
 ---
 
@@ -263,44 +296,53 @@ The Telegram bot (`src/bot/index.ts`) registers command handlers, message listen
 | `/fetch_jobs` | `bot.command('fetch_jobs')` | Executes immediate job sourcing sweep (RemoteOK, WWR, Google Alerts). |
 | `/check_liveness`| `bot.command('check_liveness')` | Runs HTTP probe on open jobs, marking 404/expired postings as `closed`. |
 | `/dashboard` | `bot.command('dashboard')` | Returns aggregated count metrics across jobs, applications, and tasks. |
-| `/jobs` | `bot.command('jobs')` | Queries open jobs and dynamically computes 1–5⭐ Gemini match scores. |
+| `/jobs` | `bot.command('jobs')` | Queries open jobs and dynamically computes 1–5⭐ Gemini match scores. Supports `refresh` and `rescore` suffixes. |
+| `/jobs_remote` | `bot.command('jobs_remote')` | Same renderer as `/jobs`, filtered to `is_remote = true`. |
 | `/apply <job_id>` | `bot.command('apply')` | Tailors CV summary & bullets for `job_id`, creating `job_applications` record with status `planning`. |
 | `/prep <job_id>` | `bot.command('prep')` | Generates STAR-method interview stories & technical questions for `job_id`. |
 | `/answer <job_id> <q>` | `bot.command('answer')` | Drafts grounded 60–120 word response for custom portal form question. |
-| `/outreach <job_id>` | `bot.command('outreach')` | Discovers recruiter lead and schedules initial cold email draft in database. |
+| `/outreach <job_id> [email]` | `bot.command('outreach')` | Proposes/reuses a recruiter contact and queues the initial cold email. Requires a verified email; never fabricates one. |
+| `/outreach_pending` | `bot.command('outreach_pending')` | Lists scheduled cold emails ordered by `send_at`. |
 | `/schools` | `bot.command('schools')` | Queries and lists tracked European & UK MSc programmes. |
 | `/scholarships` | `bot.command('scholarships')` | Queries and lists fully-funded scholarships ordered by deadline. |
+| `/fetch_schools` | `bot.command('fetch_schools')` | Runs the programme/scholarship seed and metadata refresh on demand. |
 | `/checklist <school_id>` | `bot.command('checklist')` | Generates AI document preparation checklist and saves items to `tasks`. |
 | `/sop <school_id>` | `bot.command('sop')` | Generates tailored Statement of Purpose for `school_id` and saves to `scholarship_applications`. |
 | `/tasks` | `bot.command('tasks')` | Queries and lists active checklist tasks from `tasks` table on demand. |
-| `/report` | `bot.command('report')` | Computes 7-day velocity, response latency, ghosting rates, and AI synthesis. |
-| `/sop_sample <text>` | `bot.command('sop_sample')` | Stores user's writing style sample in `user_profile.parsed_json`. |
-| *Direct CV Text Paste*| `bot.on('text')` | Intercepts pasted CV text (>100 chars) and updates `user_profile.raw_resume_text`. |
+| `/report` | `bot.command('report')` | Computes 7-day velocity, real response latency, ghosting rates, offers, and AI synthesis. |
+| `/sop_sample <text>` | `bot.command('sop_sample')` (alias `/sopsample`, `/sop sample`) | Stores user's writing style sample in `user_profile.parsed_json`. |
+| `/resume` | `bot.command('resume')` | Displays the stored base CV profile. |
+| `/resume update <text>` | `bot.command('resume')` | Replaces `user_profile.raw_resume_text`. |
+| *Direct CV Text Paste*| `bot.on('text')` | Intercepts pasted CV text (>100 chars containing 'experience', 'skills', or 'education') and updates `user_profile.raw_resume_text`. |
 
 ### 4.2 Advertised `/help` Menu Actions & Resolution Mapping
 
-The bot's `/help` text advertises 18 command entries to users. The table below maps each advertised command to its implementation resolution in the codebase:
+Every command advertised in `/help` now has a registered handler:
 
 | Advertised `/help` Command | Advertised Description | Code Implementation Resolution |
 | :--- | :--- | :--- |
-| `/jobs` | Show recent DevOps jobs with 1-5⭐ score & skill gaps | Handled by `bot.command('jobs')`. |
-| `/jobs_remote` | Show remote-only job listings | Advertised in `/help`; listings sourced via `/jobs` are all remote-tagged (`is_remote: true`). |
+| `/jobs` | Show recent DevOps jobs with 1-5⭐ score & skill gaps | Handled by `bot.command('jobs')`. Suffixes `refresh` and `rescore` fetch or force re-score. |
+| `/jobs refresh` | Fetch fresh RSS feeds, then show jobs | Handled by `bot.command('jobs')` (`shouldFetch`). |
+| `/jobs rescore` | Re-run AI scoring for latest jobs | Handled by `bot.command('jobs')` (`shouldRescore`). |
+| `/jobs_remote` | Show remote-only job listings | Handled by `bot.command('jobs_remote')`, filtered on `is_remote`. |
 | `/fetch_jobs` | Run automated job scrapers now | Handled by `bot.command('fetch_jobs')`. |
 | `/check_liveness` | Verify open job links & mark expired as closed | Handled by `bot.command('check_liveness')`. |
 | `/apply <job_id>` | Tailor CV & create application record | Handled by `bot.command('apply')`. |
 | `/prep <job_id>` | STAR Method interview prep stories | Handled by `bot.command('prep')`. |
 | `/answer <job_id> <q>` | Answer portal form questions | Handled by `bot.command('answer')`. |
-| `/outreach <job_id>` | Discover recruiter & schedule email | Handled by `bot.command('outreach')`. |
-| `/outreach_pending` | Show cold emails waiting to send | Advertised in `/help`; pending cold emails are stored with `status: 'scheduled'` in `email_outreach` table and viewed on the Web Dashboard `/tab-outreach`. |
+| `/outreach <job_id> [email]` | Discover recruiter & schedule email | Handled by `bot.command('outreach')`; requires a verified email before scheduling. |
+| `/outreach_pending` | Show cold emails waiting to send | Handled by `bot.command('outreach_pending')` via `listPendingOutreach()`. |
 | `/schools` | Show upcoming MSc programmes | Handled by `bot.command('schools')`. |
 | `/scholarships` | Show fully-funded scholarships | Handled by `bot.command('scholarships')`. |
-| `/fetch_schools` | Run school sourcing sweep | Advertised in `/help`; scholarship sourcing executes automatically once at startup via `runScholarshipSourcingPipeline()`. |
+| `/fetch_schools` | Run school sourcing sweep | Handled by `bot.command('fetch_schools')`. |
 | `/checklist <school_id>` | Generate AI task checklist | Handled by `bot.command('checklist')`. |
 | `/sop <school_id>` | Generate Statement of Purpose (SOP) | Handled by `bot.command('sop')`. |
+| `/sop_sample <text>` | Save your SOP writing style guide | Handled by `bot.command('sop_sample')` (also `/sopsample` and `/sop sample`). |
 | `/dashboard` | Live 7-day pipeline summary | Handled by `bot.command('dashboard')`. |
 | `/tasks` | Daily tasks & deadline checklist | Handled by `bot.command('tasks')`. |
 | `/report` | Weekly AI synthesis & funnel velocity digest | Handled by `bot.command('report')`. |
-| `/resume` | View or update your base CV profile | Unimplemented as a slash command. There is no `bot.command('resume')` handler, and the `bot.on('text')` listener explicitly ignores slash commands via `if (text.startsWith('/')) return next()`. Profile text updates are instead performed exclusively by sending un-prefixed CV text (>100 characters containing 'experience', 'skills', or 'education') to the text message listener. |
+| `/resume` | View your base CV profile | Handled by `bot.command('resume')`. |
+| `/resume update <text>` | Replace your base CV profile | Handled by `bot.command('resume')`. |
 
 ---
 
@@ -321,7 +363,27 @@ The bot's `/help` text advertises 18 command entries to users. The table below m
 * **Decision**: Constrained Gemini prompts to the candidate's canonical `user_profile` in PostgreSQL, instructing the model to strictly re-order and contextualize verified facts without introducing unlisted technologies.
 * **Consequences**: Substantially reduces hallucination risks while producing targeted, ATS-aligned resumes.
 
-### ADR-004: Multi-Stage Node.js 22 Alpine Build for Native Realtime WebSockets
-* **Context**: `@supabase/supabase-js` realtime client requires native global `WebSocket` support, which is experimental in Node 20 Alpine.
-* **Decision**: Upgraded Dockerfile to **`node:22-alpine`** for both builder and runner stages.
-* **Consequences**: Clean runtime execution without auxiliary WebSocket polyfill dependencies, maintaining a lightweight image size (~120MB).
+### ADR-004: Multi-Stage Node.js 22 Alpine Build
+* **Context**: The project targets a single, current LTS runtime for both CI and production, with a small image footprint and no native build toolchain in the final image.
+* **Decision**: Use **`node:22-alpine`** for both the builder and runner stages, compile TypeScript in the builder, install production dependencies with `npm ci --omit=dev`, and run as the non-root `node` user.
+* **Consequences**: Reproducible builds, a lightweight runtime image (~120MB), and no compiler or dev dependencies in production. The trade-off is that Alpine's musl libc can differ from glibc for native modules; all current dependencies are pure JavaScript.
+
+### ADR-005: Background Outreach Dispatcher + Inbound Webhook Instead of Inline Sends
+* **Context**: Sending cold emails inline from `/outreach` gave no daily-cap protection, no follow-up cadence, and no way to stop a sequence when a recruiter replied.
+* **Decision**: `/outreach` only **schedules** a row in `email_outreach`. A dispatcher runs every 5 minutes, selects due `scheduled` emails, enforces `OUTREACH_DAILY_CAP` (default 15/day) and `OUTREACH_BATCH_SIZE` (default 10), sends through Resend, stores `provider_message_id`, and queues the next stage (Day 2/5/10). A separate `POST /webhooks/outreach` endpoint (guarded by `OUTREACH_WEBHOOK_SECRET`) marks replies and bounces; a reply cancels all pending follow-ups for that contact.
+* **Consequences**: Sends survive bot restarts, sender reputation is protected by a hard daily cap, and follow-ups stop automatically. The trade-off is that delivery depends on the background interval and on an external provider (or forwarding rule) calling the webhook.
+
+### ADR-006: RLS + Sanitized Views for the Browser Dashboard
+* **Context**: The previous dashboard shipped with a placeholder project URL and a service-role key pattern that would expose CV text, contact emails, and email bodies if copied into the browser.
+* **Decision**: Enable RLS on every table. The bot keeps the service-role key server-side. The dashboard uses the anon key and may only read `jobs`, `programmes`, `scholarships`, `dashboard_applications`, and `dashboard_outreach`. The views intentionally omit CV text, tailored summaries, contact emails, and email bodies.
+* **Consequences**: A leaked dashboard key cannot read sensitive personal data. Any new dashboard feature must go through a view or a public table, which is a deliberate friction point.
+
+### ADR-007: Never Fabricate Recruiter Email Addresses
+* **Context**: Guessed addresses such as `recruiting@company.com` produce hard bounces, which damage domain reputation and can suspend a Resend account.
+* **Decision**: `leadFinder.ts` may create a proposed contact with `email: null` and `confidence_score: 0.2`, but `/outreach` refuses to schedule anything until the user supplies a verified address (or an existing contact already has one).
+* **Consequences**: Outreach volume is lower, but every send targets a real inbox and reply/bounce metrics stay meaningful.
+
+### ADR-008: Persist AI Job Evaluations on the Job Row
+* **Context**: `/jobs` re-evaluated the same listings on every call, paying Gemini latency and quota repeatedly, while the dashboard and Google Sheet had no score to display.
+* **Decision**: Persist `match_score`, `matched_skills`, `skill_gaps`, `red_flags`, `fit_summary`, and `evaluated_at` on `jobs`; reuse the stored evaluation for 7 days unless `/jobs rescore` forces a refresh.
+* **Consequences**: Faster `/jobs`, consistent scores across Telegram/dashboard/Sheets, and a clear cache-invalidation command. Stale scores are possible for up to 7 days.

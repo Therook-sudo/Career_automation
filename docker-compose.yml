@@ -1,10 +1,8 @@
-version: '3.8'
-
 services:
   n8n:
     image: docker.n8n.io/n8nio/n8n:latest
     container_name: n8n_pipeline
-    restart: always
+    restart: unless-stopped
     ports:
       - "127.0.0.1:5678:5678"
     environment:
@@ -14,26 +12,48 @@ services:
       - NODE_ENV=production
       - WEBHOOK_URL=https://n8n.therook.xyz/
       - N8N_EDITOR_BASE_URL=https://n8n.therook.xyz/
+      - GENERIC_TIMEZONE=Africa/Lagos
     volumes:
       - n8n_data:/home/node/.n8n
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:5678/healthz || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
 
   telegram_bot:
     build: .
     container_name: pipeline_bot
-    restart: always
+    restart: unless-stopped
+    init: true
     env_file:
       - .env
+    environment:
+      - NODE_ENV=production
+    ports:
+      # Inbound reply/bounce webhook. Put this behind host Nginx + TLS if you
+      # expose it publicly; otherwise leave it localhost-only.
+      - "127.0.0.1:3001:3001"
+    volumes:
+      # Allows editing config/google_alerts.txt without rebuilding the image.
+      - ./config:/app/config:ro
     depends_on:
       - n8n
 
   web_dashboard:
-    image: nginx:alpine
+    build: ./dashboard
     container_name: pipeline_dashboard
-    restart: always
+    restart: unless-stopped
     ports:
       - "127.0.0.1:8080:80"
-    volumes:
-      - ./dashboard:/usr/share/nginx/html:ro
+    environment:
+      - SUPABASE_URL=${SUPABASE_URL}
+      - SUPABASE_ANON_KEY=${SUPABASE_ANON_KEY}
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1/ >/dev/null || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
 
 volumes:
   n8n_data:

@@ -22,38 +22,41 @@
 
     * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
     body { background-color: var(--bg); color: var(--text); padding: 24px; }
-    header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 24px; border-bottom: 1px solid var(--border); padding-bottom: 16px; }
+    header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 24px; border-bottom: 1px solid var(--border); padding-bottom: 16px; gap: 16px; }
     h1 { color: var(--text-heading); font-size: 22px; }
-    .nav-tabs { display: flex; gap: 12px; margin-bottom: 24px; }
+    .nav-tabs { display: flex; gap: 12px; margin-bottom: 24px; flex-wrap: wrap; }
     .tab-btn { background: var(--card-bg); border: 1px solid var(--border); color: var(--text); padding: 8px 16px; border-radius: 6px; cursor: pointer; font-weight: 500; }
     .tab-btn.active { background: var(--blue); color: #fff; border-color: var(--blue); }
-    
+
     /* Stats Row */
     .stats-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 16px; margin-bottom: 24px; }
     .stat-card { background: var(--card-bg); border: 1px solid var(--border); padding: 16px; border-radius: 8px; }
     .stat-value { font-size: 24px; font-weight: bold; color: var(--text-heading); margin-top: 4px; }
-    
+
     /* Kanban Board */
     .kanban-board { display: grid; grid-template-columns: repeat(4, 1fr); gap: 16px; align-items: start; }
     @media (max-width: 900px) { .kanban-board { grid-template-columns: 1fr; } }
-    .kanban-col { background: var(--card-bg); border: 1px solid var(--border); border-radius: 8px; padding: 16px; }
+    .kanban-col { background: var(--card-bg); border: 1px solid var(--border); border-radius: 8px; padding: 16px; min-height: 120px; }
     .col-header { font-size: 14px; font-weight: bold; text-transform: uppercase; letter-spacing: 0.5px; margin-bottom: 12px; display: flex; justify-content: space-between; }
     .job-card { background: var(--bg); border: 1px solid var(--border); padding: 12px; border-radius: 6px; margin-bottom: 12px; }
     .job-card h4 { color: var(--text-heading); margin-bottom: 4px; font-size: 15px; }
     .job-company { color: var(--blue); font-size: 13px; font-weight: 500; margin-bottom: 8px; }
+    .job-meta { font-size: 12px; color: #8b949e; margin-top: 6px; }
     .tags { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 8px; }
     .tag { background: #21262d; border: 1px solid var(--border); font-size: 11px; padding: 2px 6px; border-radius: 4px; color: var(--text); }
-    .action-btn { background: var(--primary); color: #fff; border: none; padding: 4px 8px; border-radius: 4px; font-size: 12px; cursor: pointer; margin-top: 8px; }
-    .action-btn:hover { background: var(--primary-hover); }
 
     /* Tables */
-    .table-container { background: var(--card-bg); border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+    .table-container { background: var(--card-bg); border: 1px solid var(--border); border-radius: 8px; overflow: auto; }
     table { width: 100%; border-collapse: collapse; text-align: left; font-size: 14px; }
-    th, td { padding: 12px 16px; border-bottom: 1px solid var(--border); }
+    th, td { padding: 12px 16px; border-bottom: 1px solid var(--border); white-space: nowrap; }
     th { background: #21262d; color: var(--text-heading); font-weight: 600; }
     .badge { padding: 2px 8px; border-radius: 12px; font-size: 12px; font-weight: 500; display: inline-block; }
     .badge-success { background: rgba(46, 160, 67, 0.15); color: #3fb950; border: 1px solid rgba(46, 160, 67, 0.4); }
     .badge-info { background: rgba(88, 166, 255, 0.15); color: #58a6ff; border: 1px solid rgba(88, 166, 255, 0.4); }
+
+    .banner { display: none; padding: 12px 16px; border-radius: 8px; margin-bottom: 16px; font-size: 14px; border: 1px solid rgba(248, 81, 73, 0.5); background: rgba(248, 81, 73, 0.1); color: #ffa198; }
+    .banner.visible { display: block; }
+    .muted { color: #8b949e; font-size: 13px; }
   </style>
 </head>
 <body>
@@ -61,36 +64,38 @@
   <header>
     <div>
       <h1>🚀 Career & Scholarship Pipeline Dashboard</h1>
-      <p style="font-size: 13px; color: #8b949e; margin-top: 4px;">DevOps / Cloud Applications + International MSc Tracker</p>
+      <p class="muted" style="margin-top: 4px;">DevOps / Cloud Applications + International MSc Tracker · <span id="last-refresh">not loaded</span></p>
     </div>
-    <button class="tab-btn" onclick="refreshData()">🔄 Refresh Data</button>
+    <button class="tab-btn" id="refresh-btn">🔄 Refresh Data</button>
   </header>
+
+  <div id="config-error" class="banner"></div>
 
   <!-- Stats Bar -->
   <div class="stats-grid">
     <div class="stat-card">
-      <div style="font-size: 12px; color: #8b949e;">Sourced Jobs</div>
+      <div class="muted">Open Jobs</div>
       <div class="stat-value" id="stat-jobs">0</div>
     </div>
     <div class="stat-card">
-      <div style="font-size: 12px; color: #8b949e;">Applications Sent</div>
+      <div class="muted">Applications Sent</div>
       <div class="stat-value" id="stat-applied">0</div>
     </div>
     <div class="stat-card">
-      <div style="font-size: 12px; color: #8b949e;">Active Interviews</div>
+      <div class="muted">Active Interviews</div>
       <div class="stat-value" id="stat-interviews">0</div>
     </div>
     <div class="stat-card">
-      <div style="font-size: 12px; color: #8b949e;">MSc Programmes</div>
+      <div class="muted">MSc Programmes</div>
       <div class="stat-value" id="stat-schools">0</div>
     </div>
   </div>
 
   <!-- Navigation Tabs -->
   <div class="nav-tabs">
-    <button class="tab-btn active" onclick="showTab('kanban')">💼 Jobs Kanban Board</button>
-    <button class="tab-btn" onclick="showTab('schools')">🎓 MSc & Scholarships</button>
-    <button class="tab-btn" onclick="showTab('outreach')">📧 Cold Email Outreach</button>
+    <button class="tab-btn active" data-tab="kanban">💼 Jobs Kanban Board</button>
+    <button class="tab-btn" data-tab="schools">🎓 MSc & Scholarships</button>
+    <button class="tab-btn" data-tab="outreach">📧 Cold Email Outreach</button>
   </div>
 
   <!-- Tab 1: Jobs Kanban -->
@@ -140,97 +145,195 @@
           <th>Channel</th>
           <th>Subject</th>
           <th>Status</th>
+          <th>Stage</th>
           <th>Scheduled Send</th>
         </tr>
       </thead>
       <tbody id="outreach-table-body">
-        <tr><td colspan="5" style="text-align: center; color: #8b949e;">Loading outreach history...</td></tr>
+        <tr><td colspan="6" style="text-align: center; color: #8b949e;">Loading outreach history...</td></tr>
       </tbody>
     </table>
   </div>
 
+  <script src="config.js"></script>
   <script>
-    // Supabase Configuration Placeholder
-    const SUPABASE_URL = "https://YOUR_SUPABASE_PROJECT_ID.supabase.co";
-    const SUPABASE_ANON_KEY = "YOUR_SUPABASE_ANON_KEY";
-    
-    let supabaseClient = null;
-    if (SUPABASE_URL.includes("supabase.co")) {
-      supabaseClient = supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+    const config = window.__PIPELINE_CONFIG__ || {};
+    const configError = document.getElementById('config-error');
+
+    function showConfigError(message) {
+      configError.textContent = message;
+      configError.classList.add('visible');
     }
 
-    function showTab(tabName) {
-      document.querySelectorAll('.tab-btn').forEach(btn => btn.classList.remove('active'));
-      event.target.classList.add('active');
+    function escapeHtml(value) {
+      return String(value == null ? '' : value)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    }
+
+    function starsFor(score) {
+      const value = Math.min(5, Math.max(1, Math.round(Number(score) || 1)));
+      return '⭐'.repeat(value);
+    }
+
+    function formatDate(value) {
+      if (!value) return '—';
+      const date = new Date(value);
+      return Number.isNaN(date.getTime()) ? '—' : date.toLocaleString();
+    }
+
+    let supabaseClient = null;
+    const url = String(config.supabaseUrl || '');
+    const key = String(config.supabaseAnonKey || '');
+    const hasPlaceholder = !url || !key || /YOUR_|your-project|example\.com/i.test(url + key);
+
+    if (typeof supabase === 'undefined') {
+      showConfigError('The Supabase JavaScript CDN failed to load. Check the browser network tab and your CSP settings.');
+    } else if (hasPlaceholder || !/^https:\/\/.+\.supabase\.co\/?$/.test(url)) {
+      showConfigError('Dashboard is not configured. Create dashboard/config.js (local) or set SUPABASE_URL and SUPABASE_ANON_KEY for the dashboard container.');
+    } else {
+      supabaseClient = supabase.createClient(url, key);
+    }
+
+    function showTab(tabName, button) {
+      document.querySelectorAll('.tab-btn[data-tab]').forEach((element) => element.classList.remove('active'));
+      if (button) button.classList.add('active');
 
       document.getElementById('tab-kanban').style.display = tabName === 'kanban' ? 'grid' : 'none';
       document.getElementById('tab-schools').style.display = tabName === 'schools' ? 'block' : 'none';
       document.getElementById('tab-outreach').style.display = tabName === 'outreach' ? 'block' : 'none';
     }
 
+    document.querySelectorAll('.tab-btn[data-tab]').forEach((button) => {
+      button.addEventListener('click', () => showTab(button.dataset.tab, button));
+    });
+    document.getElementById('refresh-btn').addEventListener('click', refreshData);
+
     async function refreshData() {
       if (!supabaseClient) return;
 
-      // Fetch Jobs
-      const { data: jobs } = await supabaseClient.from('jobs').select('*').order('created_at', { ascending: false });
-      if (jobs) renderKanban(jobs);
+      configError.classList.remove('visible');
+      const [jobsResult, appsResult, programmesResult, outreachResult] = await Promise.all([
+        supabaseClient.from('jobs').select('*').order('created_at', { ascending: false }),
+        supabaseClient.from('dashboard_applications').select('*'),
+        supabaseClient.from('programmes').select('*'),
+        supabaseClient.from('dashboard_outreach').select('*').order('send_at', { ascending: true })
+      ]);
 
-      // Fetch Schools
-      const { data: programmes } = await supabaseClient.from('programmes').select('*');
-      if (programmes) renderSchools(programmes);
+      const errors = [jobsResult.error, appsResult.error, programmesResult.error, outreachResult.error]
+        .filter(Boolean)
+        .map((error) => error.message);
 
-      // Fetch Outreach
-      const { data: outreach } = await supabaseClient.from('email_outreach').select('*, contacts(name, company)');
-      if (outreach) renderOutreach(outreach);
+      if (errors.length) {
+        showConfigError('Some data could not be loaded: ' + errors.join(' · '));
+      }
+
+      if (jobsResult.data) renderKanban(jobsResult.data, appsResult.data || []);
+      if (programmesResult.data) renderSchools(programmesResult.data);
+      if (outreachResult.data) renderOutreach(outreachResult.data);
+
+      document.getElementById('last-refresh').textContent = 'updated ' + new Date().toLocaleTimeString();
     }
 
-    function renderKanban(jobs) {
-      document.getElementById('stat-jobs').innerText = jobs.length;
-      document.getElementById('col-planning').innerHTML = '';
-      document.getElementById('col-applied').innerHTML = '';
-      document.getElementById('col-interview').innerHTML = '';
-      document.getElementById('col-offer').innerHTML = '';
+    function renderKanban(jobs, applications) {
+      const applicationByJob = new Map();
+      applications.forEach((application) => {
+        if (application.job_id) applicationByJob.set(application.job_id, application);
+      });
 
-      jobs.forEach(job => {
+      const columns = {
+        planning: document.getElementById('col-planning'),
+        applied: document.getElementById('col-applied'),
+        interview: document.getElementById('col-interview'),
+        offer: document.getElementById('col-offer')
+      };
+
+      Object.values(columns).forEach((column) => { column.innerHTML = ''; });
+
+      const counts = { planning: 0, applied: 0, interview: 0, offer: 0 };
+      let openJobs = 0;
+
+      jobs.forEach((job) => {
+        if (job.status === 'open') openJobs++;
+
+        const application = applicationByJob.get(job.id);
+        const status = application?.status || (job.status === 'closed' ? 'closed' : 'planning');
+        let columnKey = 'planning';
+
+        if (status === 'applied') columnKey = 'applied';
+        else if (status === 'interview') columnKey = 'interview';
+        else if (['offer', 'rejected', 'no_response', 'closed'].includes(status)) columnKey = 'offer';
+        else if (job.status === 'closed') columnKey = 'offer';
+
+        counts[columnKey]++;
+
         const card = document.createElement('div');
         card.className = 'job-card';
         card.innerHTML = `
-          <h4>${job.title}</h4>
-          <div class="job-company">${job.company} • ${job.location}</div>
-          <div class="tags">${(job.tech_stack_tags || []).map(t => `<span class="tag">${t}</span>`).join('')}</div>
-          <a href="${job.job_url}" target="_blank" style="color: var(--blue); font-size: 12px; margin-top: 8px; display: inline-block;">View Job →</a>
+          <h4>${escapeHtml(job.title)}</h4>
+          <div class="job-company">${escapeHtml(job.company)} • ${escapeHtml(job.location)}</div>
+          <div class="job-meta">${starsFor(job.match_score)} ${job.is_remote ? '· Remote' : ''} ${application ? '· ' + escapeHtml(application.status) : ''}</div>
+          ${job.skill_gaps && job.skill_gaps.length ? `<div class="job-meta">⚠️ Gaps: ${escapeHtml(job.skill_gaps.join(', '))}</div>` : ''}
+          ${job.fit_summary ? `<div class="job-meta">${escapeHtml(job.fit_summary)}</div>` : ''}
+          <div class="tags">${(job.tech_stack_tags || []).map((tag) => `<span class="tag">${escapeHtml(tag)}</span>`).join('')}</div>
+          <a href="${escapeHtml(job.job_url)}" target="_blank" rel="noopener noreferrer" style="color: var(--blue); font-size: 12px; margin-top: 8px; display: inline-block;">View Job →</a>
         `;
-
-        if (job.status === 'open' || job.status === 'planning') document.getElementById('col-planning').appendChild(card);
-        else if (job.status === 'applied') document.getElementById('col-applied').appendChild(card);
-        else if (job.status === 'interview') document.getElementById('col-interview').appendChild(card);
-        else document.getElementById('col-offer').appendChild(card);
+        columns[columnKey].appendChild(card);
       });
+
+      document.getElementById('stat-jobs').textContent = openJobs;
+      const applicationsSent = applications.filter((application) =>
+        ['applied', 'interview', 'offer', 'rejected', 'no_response'].includes(application.status)
+      ).length;
+      document.getElementById('stat-applied').textContent = applicationsSent;
+      document.getElementById('stat-interviews').textContent = applications.filter(
+        (application) => application.status === 'interview'
+      ).length;
+      document.getElementById('count-planning').textContent = counts.planning;
+      document.getElementById('count-applied').textContent = counts.applied;
+      document.getElementById('count-interview').textContent = counts.interview;
+      document.getElementById('count-offer').textContent = counts.offer;
     }
 
     function renderSchools(programmes) {
-      document.getElementById('stat-schools').innerText = programmes.length;
+      document.getElementById('stat-schools').textContent = programmes.length;
       const tbody = document.getElementById('schools-table-body');
-      tbody.innerHTML = programmes.map(p => `
+
+      if (!programmes.length) {
+        tbody.innerHTML = '<tr><td colspan="5" style="text-align: center; color: #8b949e;">No programmes stored yet. Run /fetch_schools in Telegram.</td></tr>';
+        return;
+      }
+
+      tbody.innerHTML = programmes.map((programme) => `
         <tr>
-          <td><strong>${p.name}</strong><br><span style="color:#8b949e; font-size:12px;">${p.university}</span></td>
-          <td>${p.country}</td>
-          <td>${p.field}</td>
-          <td><span class="badge ${p.is_fully_funded ? 'badge-success' : 'badge-info'}">${p.is_fully_funded ? 'Fully Funded' : p.tuition_fee || 'Tuition Applies'}</span></td>
-          <td><a href="${p.main_link}" target="_blank" style="color: var(--blue);">Apply Portal ↗</a></td>
+          <td><strong>${escapeHtml(programme.name)}</strong><br><span class="muted">${escapeHtml(programme.university)}</span></td>
+          <td>${escapeHtml(programme.country)}</td>
+          <td>${escapeHtml(programme.field)}</td>
+          <td><span class="badge ${programme.is_fully_funded ? 'badge-success' : 'badge-info'}">${escapeHtml(programme.is_fully_funded ? 'Fully Funded' : programme.tuition_fee || 'Tuition Applies')}</span></td>
+          <td><a href="${escapeHtml(programme.main_link)}" target="_blank" rel="noopener noreferrer" style="color: var(--blue);">Apply Portal ↗</a></td>
         </tr>
       `).join('');
     }
 
     function renderOutreach(outreachList) {
       const tbody = document.getElementById('outreach-table-body');
-      tbody.innerHTML = outreachList.map(o => `
+
+      if (!outreachList.length) {
+        tbody.innerHTML = '<tr><td colspan="6" style="text-align: center; color: #8b949e;">No cold emails scheduled yet. Use /outreach in Telegram.</td></tr>';
+        return;
+      }
+
+      tbody.innerHTML = outreachList.map((item) => `
         <tr>
-          <td><strong>${o.contacts?.company || 'Company'}</strong><br><span style="color:#8b949e; font-size:12px;">${o.contacts?.name || ''}</span></td>
-          <td><span class="tag">${o.channel}</span></td>
-          <td>${o.subject || 'DevOps Outreach'}</td>
-          <td><span class="badge badge-info">${o.status}</span></td>
-          <td>${new Date(o.send_at).toLocaleDateString()}</td>
+          <td><strong>${escapeHtml(item.company || 'Company')}</strong><br><span class="muted">${escapeHtml(item.recruiter_name || '')}</span></td>
+          <td><span class="tag">${escapeHtml(item.channel || 'email')}</span></td>
+          <td>${escapeHtml(item.subject || 'No subject')}</td>
+          <td><span class="badge badge-info">${escapeHtml(item.status || 'unknown')}</span></td>
+          <td>Stage ${escapeHtml(item.follow_up_sequence_id || 1)}</td>
+          <td>${formatDate(item.send_at)}</td>
         </tr>
       `).join('');
     }

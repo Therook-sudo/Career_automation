@@ -1,0 +1,22 @@
+# Dependencies and build output
+node_modules/
+dist/
+*.tsbuildinfo
+
+# Secrets
+.env
+.env.*
+!.env.example
+
+# Generated dashboard config
+dashboard/config.js
+
+# Local/runtime artefacts
+*.log
+coverage/
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+n8n_data/
+supabase/.temp/

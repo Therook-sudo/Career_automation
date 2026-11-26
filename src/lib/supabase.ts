@@ -7,7 +7,15 @@ const supabaseUrl = process.env.SUPABASE_URL || '';
 const supabaseKey = process.env.SUPABASE_SERVICE_ROLE_KEY || '';
 
 if (!supabaseUrl || !supabaseKey) {
-  console.warn('⚠️ SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY is missing in environment variables.');
+  throw new Error(
+    'SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY are required. Copy .env.example to .env and fill them in.'
+  );
 }
 
-export const supabase = createClient(supabaseUrl, supabaseKey);
+/**
+ * Server-side client. Uses the service-role key, so it bypasses RLS. Never
+ * bundle this module or the service-role key into browser code.
+ */
+export const supabase = createClient(supabaseUrl, supabaseKey, {
+  auth: { persistSession: false, autoRefreshToken: false }
+});

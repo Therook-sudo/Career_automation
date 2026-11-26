@@ -1,12 +1,6 @@
-import { GoogleGenerativeAI } from '@google/generative-ai';
-import dotenv from 'dotenv';
 import { supabase } from '../lib/supabase';
-import { Job, UserProfile } from '../types/database';
-
-dotenv.config();
-
-const apiKey = process.env.GEMINI_API_KEY || '';
-const genAI = apiKey ? new GoogleGenerativeAI(apiKey) : null;
+import { genAI, generateText, parseJsonResponse } from '../lib/gemini';
+import { UserProfile } from '../types/database';
 
 export interface TailoredResumeResult {
   tailored_summary: string;
@@ -26,7 +20,7 @@ export async function getBaseProfile(): Promise<UserProfile | null> {
 }
 
 /**
- * AI Resume Tailoring Service using Google Gemini 2.5/2.0 Flash
+ * AI Resume Tailoring Service using Google Gemini Flash.
  */
 export async function tailorResumeForJob(jobId: string): Promise<TailoredResumeResult | null> {
   // 1. Fetch Job Details
@@ -37,7 +31,8 @@ export async function tailorResumeForJob(jobId: string): Promise<TailoredResumeR
 
   // 2. Fetch User Base Profile
   const userProfile = await getBaseProfile();
-  const rawProfileText = userProfile?.raw_resume_text || 
+  const rawProfileText =
+    userProfile?.raw_resume_text ||
     `DevOps & Cloud Engineer experienced in Kubernetes, Docker, Terraform, AWS, GCP, Node.js, and CI/CD pipelines.`;
 
   // 3. Fallback if Gemini API Key is missing
@@ -58,8 +53,6 @@ export async function tailorResumeForJob(jobId: string): Promise<TailoredResumeR
   }
 
   // 4. Build Prompt for Gemini LLM
-  const model = genAI.getGenerativeModel({ model: 'gemini-1.5-flash' });
-
   const prompt = `
 You are an expert DevOps, Cloud, and DevSecOps resume optimizer.
 Your objective is to tailor the candidate's base experience for a specific job description.
@@ -86,15 +79,19 @@ Respond ONLY with a valid JSON object matching this exact schema:
 `;
 
   try {
-    const response = await model.generateContent(prompt);
-    const responseText = response.response.text();
-    
-    // Clean JSON formatting if wrapped in ```json ... ```
-    const cleanJson = responseText.replace(/```json/g, '').replace(/```/g, '').trim();
-    const result: TailoredResumeResult = JSON.parse(cleanJson);
+    const responseText = await generateText(prompt, true);
+    const result = parseJsonResponse<TailoredResumeResult>(responseText);
 
-    await saveTailoredApplication(job.id, result);
-    return result;
+    const normalized: TailoredResumeResult = {
+      tailored_summary: String(result.tailored_summary || ''),
+      tailored_keywords: Array.isArray(result.tailored_keywords)
+        ? result.tailored_keywords.map(String)
+        : [],
+      custom_bullets: Array.isArray(result.custom_bullets) ? result.custom_bullets.map(String) : []
+    };
+
+    await saveTailoredApplication(job.id, normalized);
+    return normalized;
   } catch (error: any) {
     console.error('⚠️ Gemini AI Tailoring error:', error.message);
     throw error;
@@ -104,16 +101,23 @@ Respond ONLY with a valid JSON object matching this exact schema:
 /**
  * Persists tailored application into job_applications table.
  */
-async function saveTailoredApplication(jobId: string, result: TailoredResumeResult) {
-  const { data: existing } = await supabase.from('job_applications').select('id').eq('job_id', jobId).single();
+async function saveTailoredApplication(jobId: string, result: TailoredResumeResult): Promise<void> {
+  const { data: existing } = await supabase
+    .from('job_applications')
+    .select('id')
+    .eq('job_id', jobId)
+    .maybeSingle();
 
   if (existing) {
-    await supabase.from('job_applications').update({
-      tailored_summary: result.tailored_summary,
-      tailored_keywords: result.tailored_keywords,
-      custom_bullets: result.custom_bullets,
-      last_update: new Date().toISOString()
-    }).eq('id', existing.id);
+    await supabase
+      .from('job_applications')
+      .update({
+        tailored_summary: result.tailored_summary,
+        tailored_keywords: result.tailored_keywords,
+        custom_bullets: result.custom_bullets,
+        last_update: new Date().toISOString()
+      })
+      .eq('id', existing.id);
   } else {
     await supabase.from('job_applications').insert({
       job_id: jobId,
