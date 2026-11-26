@@ -271,11 +271,11 @@ The system is deployed on a Contabo Linux VPS using Docker Compose alongside exi
 
 | Container Name | Base Image | Port Mapping | Bound Host Interface | Purpose |
 | :--- | :--- | :--- | :--- | :--- |
-| `pipeline_bot` | `node:22-alpine` | `3001:3001` | `127.0.0.1:3001` | Telegram Bot Worker, schedulers, and inbound outreach webhook |
+| `pipeline_bot` | `node:22-alpine` | `3011:3001` | `127.0.0.1:3011` | Telegram Bot Worker, schedulers, and inbound outreach webhook |
 | `pipeline_dashboard`| `nginx:alpine` (built from `dashboard/Dockerfile`) | `8080:80` | `127.0.0.1:8080` | Static Web Kanban Dashboard |
 | `n8n_pipeline` | `docker.n8n.io/n8nio/n8n:latest` | `5678:5678` | `127.0.0.1:5678` | 4-Branch Google Sheets Sync Engine |
 
-* Host Nginx terminates SSL via Certbot (Let's Encrypt) and proxies `pipeline.therook.xyz` to `127.0.0.1:8080` and `n8n.therook.xyz` to `127.0.0.1:5678`. The outreach webhook (`POST /webhooks/outreach`, `GET /health`) listens on `127.0.0.1:3001` and is only reachable externally if you add a proxy rule.
+* Host Nginx terminates SSL via Certbot (Let's Encrypt) and proxies `pipeline.therook.xyz` to `127.0.0.1:8080` and `n8n.therook.xyz` to `127.0.0.1:5678`. The outreach webhook (`POST /webhooks/outreach`, `GET /health`) listens on `127.0.0.1:3011` on the host (container port `3001`) and is only reachable externally if you add a proxy rule.
 * The bot container runs as the non-root `node` user, installs production dependencies with `npm ci --omit=dev`, and copies `config/` (mounted read-only in Compose) so `config/google_alerts.txt` can be edited without a rebuild.
 * The dashboard container generates `config.js` at startup from `SUPABASE_URL` and `SUPABASE_ANON_KEY`; it fails fast if either is missing and never receives the service-role key.
 * Environment variables (`SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, `SUPABASE_ANON_KEY`, `TELEGRAM_BOT_TOKEN`, `TELEGRAM_ALLOWED_USER_ID`, `GEMINI_API_KEY`, `RESEND_API_KEY`, `OUTREACH_WEBHOOK_SECRET`) are injected via `.env` deployed by GitHub Actions (`.github/workflows/deploy.yml`).

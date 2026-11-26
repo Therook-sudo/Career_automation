@@ -230,11 +230,11 @@ docker compose up -d --build
 
 ### Server Ports & Subdomains:
 * 🤖 **Telegram Bot**: Listens 24/7 in background (`pipeline_bot`).
-* 🔔 **Outreach Webhook**: `127.0.0.1:3001` (`POST /webhooks/outreach`, `GET /health`).
+* 🔔 **Outreach Webhook**: `127.0.0.1:3011` (`POST /webhooks/outreach`, `GET /health`).
 * 💻 **Web Dashboard**: Access at `http://YOUR_VPS_IP:8080` (or `pipeline.yourdomain.com`).
 * ⚙️ **n8n Automation**: Access at `http://YOUR_VPS_IP:5678` (or `n8n.yourdomain.com`).
 
-The dashboard image is built from `dashboard/Dockerfile`; `SUPABASE_URL` + `SUPABASE_ANON_KEY` are injected at container start. To expose the webhook publicly, proxy `https://pipeline.therook.xyz/webhooks/outreach` to `127.0.0.1:3001` in host Nginx and set `OUTREACH_WEBHOOK_SECRET`.
+The dashboard image is built from `dashboard/Dockerfile`; `SUPABASE_URL` + `SUPABASE_ANON_KEY` are injected at container start. To expose the webhook publicly, proxy `https://pipeline.therook.xyz/webhooks/outreach` to `127.0.0.1:3011` in host Nginx and set `OUTREACH_WEBHOOK_SECRET`.
 
 ### Reply/Bounce Webhook Contract
 

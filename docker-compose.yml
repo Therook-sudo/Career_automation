@@ -32,8 +32,9 @@ services:
       - NODE_ENV=production
     ports:
       # Inbound reply/bounce webhook. Put this behind host Nginx + TLS if you
-      # expose it publicly; otherwise leave it localhost-only.
-      - "127.0.0.1:3001:3001"
+      # expose it publicly; otherwise leave it localhost-only. Host port 3011 avoids
+      # collisions with other services already using 3001 on the VPS.
+      - "127.0.0.1:3011:3001"
     volumes:
       # Allows editing config/google_alerts.txt without rebuilding the image.
       - ./config:/app/config:ro

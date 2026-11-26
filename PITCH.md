@@ -108,7 +108,7 @@ Self-hosted n8n orchestrates a **4-branch scheduled workflow** querying PostgreS
 
 ### 6. Infrastructure, Docker & CI/CD Pipeline
 * **Containerization**: Multi-stage Docker builds using **`node:22-alpine`** for native WebSocket support and minimal image footprint (~120MB). The runner uses `npm ci --omit=dev`, runs as the non-root `node` user, and bakes in `config/google_alerts.txt`.
-* **Workload Coexistence**: Docker Compose binds internal services to localhost (`127.0.0.1:8080` for Dashboard, `127.0.0.1:5678` for n8n, `127.0.0.1:3001` for the outreach webhook), running alongside existing VPS workloads without port collision.
+* **Workload Coexistence**: Docker Compose binds internal services to localhost (`127.0.0.1:8080` for Dashboard, `127.0.0.1:5678` for n8n, `127.0.0.1:3011` for the outreach webhook), running alongside existing VPS workloads without port collision.
 * **Reverse Proxy & SSL**: Host Nginx routes `pipeline.therook.xyz` and `n8n.therook.xyz` with automated SSL certificate renewal via Let's Encrypt / Certbot.
 * **GitHub Actions CI/CD**: Pull requests and pushes type-check/build the TypeScript project, validate the n8n JSON, then pushes to `main` deploy over SSH with `git fetch` + hard reset, `.env` injection from GitHub Secrets, and a `docker compose up -d --build` plus container health assertion.
 
