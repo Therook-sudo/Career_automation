@@ -915,10 +915,11 @@ bot.catch((error, ctx) => {
 
 let webhookServer: http.Server | null = null;
 
-// Start bot & background sourcing schedulers
+// Start bot & background sourcing schedulers.
+// Telegraf v4 launch() resolves when polling stops, not when it starts, so
+// startup work must run in the onLaunch callback (fires after getMe/auth).
 bot
-  .launch()
-  .then(() => {
+  .launch({}, () => {
     console.log('🤖 Telegram Bot successfully launched & connected to Supabase!');
 
     webhookServer = startOutreachWebhookServer();
