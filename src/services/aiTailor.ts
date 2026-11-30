@@ -12,11 +12,34 @@ export interface TailoredResumeResult {
  * Retrieves the candidate's base profile from Supabase user_profile table.
  */
 export async function getBaseProfile(): Promise<UserProfile | null> {
-  const { data, error } = await supabase.from('user_profile').select('*').limit(1).single();
+  const { data, error } = await supabase.from('user_profile').select('*').limit(1).maybeSingle();
   if (error || !data) {
     return null;
   }
   return data as UserProfile;
+}
+
+/**
+ * Returns the stored CV text or throws. Every generator that writes about the
+ * candidate is grounded in this text; without it the model would have to
+ * invent experience, so we refuse instead of substituting a generic profile.
+ */
+export function requireResumeText(profile: UserProfile | null): string {
+  const text = profile?.raw_resume_text?.trim();
+  if (!text) {
+    throw new Error('No base CV is stored yet. Send /resume update <your CV text> first.');
+  }
+  return text;
+}
+
+/**
+ * Throws when Gemini is not configured. Used by generators that have no honest
+ * non-AI fallback (a template would put words in the candidate's mouth).
+ */
+export function requireAi(feature: string): void {
+  if (!genAI) {
+    throw new Error(`${feature} needs GEMINI_API_KEY to be configured.`);
+  }
 }
 
 /**
@@ -29,35 +52,17 @@ export async function tailorResumeForJob(jobId: string): Promise<TailoredResumeR
     throw new Error(`Job with ID ${jobId} not found.`);
   }
 
-  // 2. Fetch User Base Profile
+  // 2. Fetch User Base Profile (required: tailoring only re-words real facts)
   const userProfile = await getBaseProfile();
-  const rawProfileText =
-    userProfile?.raw_resume_text ||
-    `DevOps & Cloud Engineer experienced in Kubernetes, Docker, Terraform, AWS, GCP, Node.js, and CI/CD pipelines.`;
+  const rawProfileText = requireResumeText(userProfile);
+  requireAi('Resume tailoring');
 
-  // 3. Fallback if Gemini API Key is missing
-  if (!genAI) {
-    console.warn('⚠️ GEMINI_API_KEY missing. Returning mock tailored resume output.');
-    const mockResult: TailoredResumeResult = {
-      tailored_summary: `DevOps Engineer specializing in ${job.title} roles at ${job.company}, focusing on cloud infrastructure, Kubernetes, and automated CI/CD pipelines.`,
-      tailored_keywords: job.tech_stack_tags || ['Kubernetes', 'Docker', 'AWS', 'Terraform', 'CI/CD'],
-      custom_bullets: [
-        `Architected resilient Kubernetes and containerized infrastructure tailored for ${job.company}'s cloud workload.`,
-        `Automated Terraform infrastructure provisioning reducing deployment downtime by 40%.`,
-        `Integrated DevSecOps automated vulnerability scanning into active Node.js / Docker CI/CD pipelines.`
-      ]
-    };
-
-    await saveTailoredApplication(job.id, mockResult);
-    return mockResult;
-  }
-
-  // 4. Build Prompt for Gemini LLM
+  // 3. Build Prompt for Gemini LLM
   const prompt = `
 You are an expert DevOps, Cloud, and DevSecOps resume optimizer.
 Your objective is to tailor the candidate's base experience for a specific job description.
 
-STRICT GUARDRAIL: Do NOT fabricate, invent, or hallucinate companies, degrees, dates, or unearned certifications. You may ONLY re-word, re-prioritize, and highlight relevant matching skills.
+STRICT GUARDRAIL: Do NOT fabricate, invent, or hallucinate companies, degrees, dates, metrics, or unearned certifications. You may ONLY re-word, re-prioritize, and highlight facts that appear in the Candidate Base Profile.
 
 Candidate Base Profile:
 ${rawProfileText}
@@ -100,6 +105,9 @@ Respond ONLY with a valid JSON object matching this exact schema:
 
 /**
  * Persists tailored application into job_applications table.
+ *
+ * A new record starts in 'planning' with no date_applied: tailoring a CV is
+ * not submitting an application. /status <job_id> applied sets the date.
  */
 async function saveTailoredApplication(jobId: string, result: TailoredResumeResult): Promise<void> {
   const { data: existing } = await supabase
@@ -114,8 +122,7 @@ async function saveTailoredApplication(jobId: string, result: TailoredResumeResu
       .update({
         tailored_summary: result.tailored_summary,
         tailored_keywords: result.tailored_keywords,
-        custom_bullets: result.custom_bullets,
-        last_update: new Date().toISOString()
+        custom_bullets: result.custom_bullets
       })
       .eq('id', existing.id);
   } else {
@@ -125,8 +132,7 @@ async function saveTailoredApplication(jobId: string, result: TailoredResumeResu
       tailored_summary: result.tailored_summary,
       tailored_keywords: result.tailored_keywords,
       custom_bullets: result.custom_bullets,
-      application_channel: 'portal',
-      date_applied: new Date().toISOString()
+      application_channel: 'portal'
     });
   }
 }

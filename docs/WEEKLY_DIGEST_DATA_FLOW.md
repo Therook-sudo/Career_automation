@@ -31,7 +31,7 @@ sequenceDiagram
 
     Engine->>DB: SELECT COUNT FROM jobs WHERE created_at >= weekStart
     DB-->>Engine: sourcedJobsCount
-    Engine->>DB: SELECT COUNT FROM job_applications WHERE created_at >= weekStart
+    Engine->>DB: SELECT COUNT FROM job_applications WHERE status IN (submitted) AND date_applied >= weekStart
     DB-->>Engine: applicationsSentCount
     Engine->>DB: SELECT COUNT FROM job_applications WHERE status IN ('interview','offer','rejected') AND last_update >= weekStart
     DB-->>Engine: responsesReceivedCount
@@ -49,11 +49,11 @@ sequenceDiagram
     DB-->>Engine: outreachRepliedCount
     Engine->>DB: SELECT COUNT, channel = 'linkedin_dm' FROM email_outreach (sent / replied this week)
     DB-->>Engine: dmSentCount, dmRepliedCount
-    Engine->>DB: SELECT COUNT FROM job_applications WHERE created_at <= fourteenDaysAgo
+    Engine->>DB: SELECT COUNT FROM job_applications WHERE status IN (submitted) AND date_applied <= fourteenDaysAgo
     DB-->>Engine: totalOlderApps (ghosting denominator)
-    Engine->>DB: SELECT COUNT FROM job_applications WHERE status = 'applied' AND created_at <= fourteenDaysAgo
+    Engine->>DB: SELECT COUNT FROM job_applications WHERE status IN ('applied','no_response') AND date_applied <= fourteenDaysAgo
     DB-->>Engine: ghostedApps (ghosting numerator)
-    Engine->>DB: SELECT date_applied, created_at, last_update WHERE status IN ('interview','offer','rejected') AND last_update >= weekStart
+    Engine->>DB: SELECT date_applied, last_update WHERE status IN ('interview','offer','rejected') AND date_applied IS NOT NULL AND last_update >= weekStart
     DB-->>Engine: response timing rows
 
     Note over Engine,Engine: Step 3: Mathematical Metric Reductions
@@ -109,7 +109,7 @@ sequenceDiagram
 | Metric Name | Table Sourced | SQL Filter / Criteria | Time Window Covered | Metric Purpose |
 | :--- | :--- | :--- | :--- | :--- |
 | **`sourcedJobsCount`** | `jobs` | `.gte('created_at', weekStartStr)` | Past 7 Days (`[now-7d, now]`) | Sourcing volume & feed throughput |
-| **`applicationsSentCount`** | `job_applications` | `.gte('created_at', weekStartStr)` | Past 7 Days (`[now-7d, now]`) | Tailoring & submission activity |
+| **`applicationsSentCount`** | `job_applications` | `.in('status', SUBMITTED_STATUSES).gte('date_applied', weekStartStr)` | Past 7 Days (`[now-7d, now]`) | Applications actually submitted (set via `/status`) |
 | **`responsesReceivedCount`** | `job_applications` | `.in('status', ['interview','offer','rejected']).gte('last_update', weekStartStr)` | Past 7 Days | Responses received (any outcome) |
 | **`interviewsCount`** | `job_applications` | `.eq('status', 'interview')` | **All-Time Active Snapshot** | Current active interview pipeline load |
 | **`offersCount`** | `job_applications` | `.eq('status', 'offer').gte('last_update', weekStartStr)` | Past 7 Days | Offers received this week |
@@ -119,8 +119,8 @@ sequenceDiagram
 | **`outreachRepliedCount`** | `email_outreach` | `.eq('status', 'replied').gte('created_at', weekStartStr)` | Outreach Created in Past 7 Days | Cohort-filtered recruiter engagement count |
 | **`dmSentCount`** | `email_outreach` | `.eq('channel','linkedin_dm').eq('status','sent').gte('sent_at', weekStartStr)` | Past 7 Days | LinkedIn DM volume |
 | **`dmRepliedCount`** | `email_outreach` | `.eq('channel','linkedin_dm').eq('status','replied').gte('created_at', weekStartStr)` | Outreach Created in Past 7 Days | LinkedIn DM reply count |
-| **`totalOlderApps`** | `job_applications` | `.lte('created_at', fourteenDaysAgo.toISOString())` | Created $\ge 14$ days ago | Denominator for ghosting rate |
-| **`ghostedApps`** | `job_applications` | `.eq('status', 'applied').lte('created_at', fourteenDaysAgo.toISOString())` | Created $\ge 14$ days ago | Unresponsive applications numerator |
+| **`totalOlderApps`** | `job_applications` | `.in('status', SUBMITTED_STATUSES).lte('date_applied', fourteenDaysAgo.toISOString())` | Submitted $\ge 14$ days ago | Denominator for ghosting rate |
+| **`ghostedApps`** | `job_applications` | `.in('status', ['applied', 'no_response']).lte('date_applied', fourteenDaysAgo.toISOString())` | Submitted $\ge 14$ days ago | Unresponsive applications numerator |
 | **response timing rows** | `job_applications` | `.in('status', ['interview','offer','rejected']).gte('last_update', weekStartStr).limit(500)` | Past 7 Days | Real average response latency |
 
 > **Architectural Note on `outreachRepliedCount` & Cohort Filtering**:

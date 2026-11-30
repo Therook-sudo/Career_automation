@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import http from 'http';
 import { supabase } from '../lib/supabase';
 import { cancelSequenceOnReply } from './emailOutreach';
@@ -18,6 +19,13 @@ interface OutreachWebhookPayload {
 }
 
 const MAX_BODY_BYTES = 1024 * 1024;
+
+/** Constant-time comparison, so response timing does not leak the secret. */
+function secretsMatch(provided: string, expected: string): boolean {
+  const a = crypto.createHash('sha256').update(provided).digest();
+  const b = crypto.createHash('sha256').update(expected).digest();
+  return crypto.timingSafeEqual(a, b);
+}
 
 function readBody(req: http.IncomingMessage): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -145,9 +153,9 @@ export function startOutreachWebhookServer(): http.Server | null {
       return sendJson(res, 404, { error: 'Not found' });
     }
 
+    // Header only: a secret in the query string ends up in proxy and access logs.
     const headerSecret = req.headers['x-webhook-secret'];
-    const querySecret = requestUrl.searchParams.get('secret');
-    if (headerSecret !== secret && querySecret !== secret) {
+    if (typeof headerSecret !== 'string' || !secretsMatch(headerSecret, secret)) {
       return sendJson(res, 401, { error: 'Unauthorized' });
     }
 

@@ -1,6 +1,6 @@
 import { supabase } from '../lib/supabase';
-import { genAI, generateText } from '../lib/gemini';
-import { getBaseProfile } from './aiTailor';
+import { generateText } from '../lib/gemini';
+import { getBaseProfile, requireAi, requireResumeText } from './aiTailor';
 
 /**
  * AI Statement of Purpose (SOP) Generator for MSc University Applications.
@@ -16,26 +16,10 @@ export async function generateSopForProgramme(programmeId: string): Promise<stri
   }
 
   const userProfile = await getBaseProfile();
-  const candidateName = userProfile?.full_name || 'Chukwuemeka Abiodun Ezeliora';
-  const rawProfile =
-    userProfile?.raw_resume_text ||
-    'First Class Honours (4.76/5.00 CGPA) Computer Science graduate and DevOps & Cloud Engineer with experience in Kubernetes, Terraform, AWS, and Security.';
+  const rawProfile = requireResumeText(userProfile);
+  requireAi('SOP generation');
+  const candidateName = userProfile?.full_name || 'Candidate';
   const sampleStyle = userProfile?.parsed_json?.sop_sample || '';
-
-  if (!genAI) {
-    // Fallback SOP draft template
-    const fallbackSop =
-      `STATEMENT OF PURPOSE\n\n` +
-      `Applicant: ${candidateName}\n` +
-      `Target Programme: ${programme.name}\n` +
-      `University: ${programme.university} (${programme.country})\n\n` +
-      `My passion for cloud infrastructure, distributed systems, and security drives my application to the ${programme.name} at ${programme.university}. Having worked as a DevOps and Cloud Engineer, I have architected resilient containerized environments, automated CI/CD pipelines, and enforced DevSecOps standards.\n\n` +
-      `The specialized curriculum offered at ${programme.university} aligns perfectly with my career goal to lead large-scale cloud security research and engineering. I am particularly drawn to ${programme.field} and look forward to contributing my technical experience to the academic community.\n\n` +
-      `Sincerely,\n${candidateName}`;
-
-    await saveSopDraft(programmeId, fallbackSop);
-    return fallbackSop;
-  }
 
   const prompt = `
 You are an expert academic advisor writing an authentic, publication-grade Statement of Purpose (SOP) for an elite European Masters degree application.
@@ -58,11 +42,13 @@ ${sampleStyle}
 
 SOP STRUCTURE & GUIDELINES:
 1. Introduction: Compelling hook expressing profound interest in ${programme.name} at ${programme.university}.
-2. Academic Rigor & Research: Connect candidate's First Class academic background, undergraduate thesis, and technical systems to academic readiness.
-3. Industry & Systems Engineering: Detail practical cloud, DevOps, container orchestration, and real-world system resilience accomplishments.
+2. Academic Background: Connect the candidate's academic record (as stated in the background) to academic readiness.
+3. Industry & Systems Engineering: Detail the practical engineering accomplishments stated in the background.
 4. Why this Specific Programme: Mention specific coursework, labs, and research focus in ${programme.field}.
 5. Long-term Vision: Articulate how this MSc supports leading resilient infrastructure and contributing back to the global tech ecosystem.
 6. Tone: Intellectual, ambitious, grounded, polished academic tone (~600 - 800 words).
+
+GROUNDING RULE: Use ONLY facts present in the Candidate Background (and the style sample, if given). Do NOT invent grades, honours, theses, employers, projects, publications, or metrics. If a section has no supporting facts, keep it brief rather than filling it in.
 
 Write the complete Statement of Purpose below:
 `;

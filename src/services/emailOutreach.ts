@@ -9,6 +9,8 @@ const resend = resendApiKey ? new Resend(resendApiKey) : null;
 
 const DAILY_SEND_CAP = Number(process.env.OUTREACH_DAILY_CAP || 15);
 const SEND_BATCH_SIZE = Number(process.env.OUTREACH_BATCH_SIZE || 10);
+const MAX_SEND_ATTEMPTS = Number(process.env.OUTREACH_MAX_ATTEMPTS || 5);
+const RETRY_BASE_MINUTES = 15;
 const FOLLOW_UP_DELAY_DAYS: Record<number, number | null> = {
   1: 2, // Day 2: reminder
   2: 3, // Day 5: value-add
@@ -34,6 +36,39 @@ function isValidEmail(email: string | null | undefined): email is string {
   return Boolean(email && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email));
 }
 
+interface FallbackDraftInput {
+  contactName?: string | null;
+  company: string;
+  jobTitle: string;
+  candidateName: string;
+  headline?: string | null;
+}
+
+/**
+ * Plain template used when Gemini is unavailable or fails. It makes no claims
+ * about the candidate beyond the stored headline: these emails go to real people.
+ */
+function fallbackDraft(sequenceStage: number, input: FallbackDraftInput): DraftEmailResult {
+  const greeting = `Hi ${input.contactName || 'there'},`;
+  const intro = input.headline ? ` I work as a ${input.headline}, and` : '';
+  const subjects: Record<number, string> = {
+    1: `${input.jobTitle} role at ${input.company}`,
+    2: `Following up: ${input.jobTitle} at ${input.company}`,
+    3: `Checking in: ${input.jobTitle} at ${input.company}`,
+    4: `Final note: ${input.jobTitle} at ${input.company}`
+  };
+  const bodies: Record<number, string> = {
+    1: `${greeting}\n\nI saw that ${input.company} is hiring for the ${input.jobTitle} role.${intro} I'd welcome a short conversation about the position and the team.\n\nBest regards,\n${input.candidateName}`,
+    2: `${greeting}\n\nFollowing up on my earlier note about the ${input.jobTitle} role. Would a brief 10-minute call in the next week or two work for you?\n\nBest,\n${input.candidateName}`,
+    3: `${greeting}\n\nI'm still very interested in the ${input.jobTitle} role at ${input.company} and happy to share more about my background if useful.\n\nBest,\n${input.candidateName}`,
+    4: `${greeting}\n\nI understand you're busy, so this is my last note. If the ${input.jobTitle} role or a similar one opens up, I'd be glad to talk.\n\nBest,\n${input.candidateName}`
+  };
+  return {
+    subject: subjects[sequenceStage] || subjects[1],
+    body: bodies[sequenceStage] || bodies[1]
+  };
+}
+
 /**
  * Generates personalized cold email draft using Gemini AI.
  */
@@ -46,30 +81,22 @@ export async function draftPersonalizedEmail(
   const { data: contact } = await supabase.from('contacts').select('*').eq('id', contactId).single();
   const userProfile = await getBaseProfile();
 
-  const candidateName = userProfile?.full_name || 'DevOps Engineer';
+  const candidateName = userProfile?.full_name || 'Candidate';
   const company = job?.company || contact?.company || 'Target Company';
   const jobTitle = job?.title || 'DevOps Engineer';
+  const fallbackInput: FallbackDraftInput = {
+    contactName: contact?.name,
+    company,
+    jobTitle,
+    candidateName,
+    headline: userProfile?.headline
+  };
+  const profileText =
+    (userProfile?.raw_resume_text || userProfile?.headline || '').slice(0, 4000) ||
+    'No profile stored: do not mention any specific experience.';
 
   if (!genAI) {
-    // Fallback template if Gemini key is absent
-    const fallbackSubjects: Record<number, string> = {
-      1: `${jobTitle} Role @ ${company} - DevOps & Cloud Infrastructure Experience`,
-      2: `Quick Follow-up regarding ${jobTitle} role @ ${company}`,
-      3: `Cloud Security Architecture Project - ${jobTitle} @ ${company}`,
-      4: `Final check-in: ${jobTitle} position`
-    };
-
-    const fallbackBodies: Record<number, string> = {
-      1: `Hi ${contact?.name || 'there'},\n\nI noticed ${company} is hiring a ${jobTitle}. I'm a DevOps & Cloud Engineer specializing in Kubernetes, Terraform, and automated CI/CD pipelines.\n\nRecently, I built containerized cloud infrastructure that reduced deployment times by 40%. Given ${company}'s focus on cloud scale, I'd love to connect.\n\nBest regards,\n${candidateName}`,
-      2: `Hi ${contact?.name || 'there'},\n\nFollowing up on my previous message regarding the ${jobTitle} role. I'd welcome a brief 10-minute chat to discuss how I can support ${company}'s cloud goals.\n\nBest,\n${candidateName}`,
-      3: `Hi ${contact?.name || 'there'},\n\nThought you might find this interesting: I recently published a DevSecOps automated vulnerability scanning template for Kubernetes workloads. Would love to share how this applies to ${company}.\n\nBest,\n${candidateName}`,
-      4: `Hi ${contact?.name || 'there'},\n\nI understand you're busy! This is my final check-in. If you ever need a DevOps / Cloud Specialist at ${company}, feel free to keep my details handy.\n\nBest,\n${candidateName}`
-    };
-
-    return {
-      subject: fallbackSubjects[sequenceStage] || fallbackSubjects[1],
-      body: fallbackBodies[sequenceStage] || fallbackBodies[1]
-    };
+    return fallbackDraft(sequenceStage, fallbackInput);
   }
 
   const prompt = `
@@ -82,10 +109,14 @@ Target Company: ${company}
 Contact Name: ${contact?.name || 'Hiring Manager'}
 Tech Stack Required: ${job?.tech_stack_tags ? job.tech_stack_tags.join(', ') : 'DevOps, Kubernetes, Cloud'}
 
+Candidate Profile (the ONLY source of facts about the candidate):
+${profileText}
+
 CONSTRAINTS:
 - Maximum 120 words.
 - Natural, professional, human tone (NOT spammy or robotic).
-- Do NOT exaggerate or invent fake experience.
+- Only mention experience, projects, tools, or numbers that appear in the Candidate Profile. Never invent links, publications, or metrics.
+- For the value-add stage, reference something real from the profile or the role; if there is nothing suitable, write a short polite check-in instead.
 - Include a direct call to action.
 
 Respond ONLY with valid JSON matching:
@@ -99,15 +130,12 @@ Respond ONLY with valid JSON matching:
     const text = await generateText(prompt, true);
     const parsed = parseJsonResponse<DraftEmailResult>(text);
     return {
-      subject: String(parsed.subject || `${jobTitle} Role @ ${company}`),
-      body: String(parsed.body || '')
+      subject: String(parsed.subject || `${jobTitle} role at ${company}`),
+      body: String(parsed.body || '') || fallbackDraft(sequenceStage, fallbackInput).body
     };
   } catch (error: any) {
     console.error('⚠️ AI Email Draft error:', error.message);
-    return {
-      subject: `${jobTitle} Role @ ${company}`,
-      body: `Hi ${contact?.name || 'there'},\n\nI'm reaching out regarding the ${jobTitle} position at ${company}. I have hands-on experience in Kubernetes, Terraform, and cloud infrastructure.\n\nBest regards,\n${candidateName}`
-    };
+    return fallbackDraft(sequenceStage, fallbackInput);
   }
 }
 
@@ -178,7 +206,7 @@ export async function sendOutreachEmail(outreachId: string): Promise<boolean> {
     return false;
   }
 
-  if (['cancelled', 'replied', 'sent', 'bounced'].includes(outreach.status)) {
+  if (outreach.status !== 'scheduled') {
     console.log(`Skipping send for outreach ${outreachId} because status is ${outreach.status}`);
     return false;
   }
@@ -215,7 +243,7 @@ export async function sendOutreachEmail(outreachId: string): Promise<boolean> {
     });
 
     if (sendError) {
-      throw new Error(sendError.message || 'Resend rejected the message');
+      throw new Error(`${sendError.name || 'resend_error'}: ${sendError.message || 'Resend rejected the message'}`);
     }
 
     await supabase
@@ -230,9 +258,33 @@ export async function sendOutreachEmail(outreachId: string): Promise<boolean> {
     console.log(`✅ Email sent via Resend to ${recipientEmail}`);
     return true;
   } catch (err: any) {
-    console.error('⚠️ Resend email send error:', err.message);
-    await supabase.from('email_outreach').update({ status: 'bounced' }).eq('id', outreachId);
+    // A failed API call (bad key, quota, rate limit, network) is not a bounce:
+    // real bounces arrive through the webhook. Keep the message scheduled and
+    // retry with backoff, giving up only after MAX_SEND_ATTEMPTS.
+    await recordSendFailure(outreachId, Number(outreach.send_attempts || 0), String(err.message || err));
     return false;
+  }
+}
+
+async function recordSendFailure(outreachId: string, previousAttempts: number, message: string): Promise<void> {
+  const attempts = previousAttempts + 1;
+  console.error(`⚠️ Resend send error (attempt ${attempts}/${MAX_SEND_ATTEMPTS}) for ${outreachId}:`, message);
+
+  if (attempts >= MAX_SEND_ATTEMPTS) {
+    await supabase.from('email_outreach').update({ status: 'failed' }).eq('id', outreachId);
+  } else {
+    const retryAt = new Date(Date.now() + RETRY_BASE_MINUTES * 60_000 * 2 ** (attempts - 1));
+    await supabase.from('email_outreach').update({ send_at: retryAt.toISOString() }).eq('id', outreachId);
+  }
+
+  // Separate update so a database without migration 002 still gets the
+  // backoff above (send_attempts and last_error are added by that migration).
+  const { error } = await supabase
+    .from('email_outreach')
+    .update({ send_attempts: attempts, last_error: message.slice(0, 500) })
+    .eq('id', outreachId);
+  if (error) {
+    console.warn('⚠️ Could not record send attempt (run supabase/migrations/002_bugfixes.sql):', error.message);
   }
 }
 
@@ -272,14 +324,32 @@ async function scheduleNextFollowUp(outreach: ScheduledOutreachRow): Promise<voi
  * Background dispatcher: sends all due emails up to the daily cap, then queues
  * the next follow-up for each successful send.
  */
+let dispatcherRunning = false;
+
 export async function processScheduledOutreach(): Promise<{ sent: number; failed: number; skipped: number }> {
+  // setInterval does not wait for the previous run; a slow run (AI drafting
+  // follow-ups) must not overlap the next one and double-send.
+  if (dispatcherRunning) {
+    return { sent: 0, failed: 0, skipped: 0 };
+  }
+  dispatcherRunning = true;
+  try {
+    return await dispatchDueOutreach();
+  } finally {
+    dispatcherRunning = false;
+  }
+}
+
+async function dispatchDueOutreach(): Promise<{ sent: number; failed: number; skipped: number }> {
   const startOfDay = new Date();
   startOfDay.setUTCHours(0, 0, 0, 0);
 
+  // Counted by sent_at, not status: a message sent today that was later marked
+  // replied/bounced still used up today's quota.
   const { count: sentToday } = await supabase
     .from('email_outreach')
     .select('*', { count: 'exact', head: true })
-    .eq('status', 'sent')
+    .not('sent_at', 'is', null)
     .gte('sent_at', startOfDay.toISOString());
 
   const remainingToday = Math.max(0, DAILY_SEND_CAP - (sentToday || 0));
@@ -314,7 +384,8 @@ export async function processScheduledOutreach(): Promise<{ sent: number; failed
 
     const ok = await sendOutreachEmail(row.id);
     if (!ok) {
-      // sendOutreachEmail skips records that are no longer scheduled.
+      // Either the record is no longer scheduled, or the send failed and was
+      // rescheduled with backoff.
       skipped++;
       continue;
     }

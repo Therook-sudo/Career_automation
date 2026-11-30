@@ -42,6 +42,7 @@ async function computeAverageResponseDays(weekStartStr: string): Promise<number>
     .from('job_applications')
     .select('status, date_applied, created_at, last_update')
     .in('status', RESPONDED_STATUSES)
+    .not('date_applied', 'is', null)
     .gte('last_update', weekStartStr)
     .limit(500);
 
@@ -49,7 +50,7 @@ async function computeAverageResponseDays(weekStartStr: string): Promise<number>
 
   const durations = (data as ApplicationTimingRow[])
     .map((row) => {
-      const started = new Date(row.date_applied || row.created_at || '').getTime();
+      const started = new Date(row.date_applied || '').getTime();
       const responded = new Date(row.last_update || '').getTime();
       if (!Number.isFinite(started) || !Number.isFinite(responded)) return null;
       const days = (responded - started) / DAY_MS;
@@ -81,10 +82,13 @@ export async function computeWeeklyMetrics(): Promise<WeeklyMetricsReport> {
     .from('jobs')
     .select('*', { count: 'exact', head: true })
     .gte('created_at', weekStartStr);
+  // Submitted this week = date_applied in the window. A row created by /apply
+  // (CV tailoring) stays in 'planning' with no date_applied until /status.
   const { count: applicationsSentCount } = await supabase
     .from('job_applications')
     .select('*', { count: 'exact', head: true })
-    .gte('created_at', weekStartStr);
+    .in('status', SUBMITTED_STATUSES)
+    .gte('date_applied', weekStartStr);
   const { count: responsesReceivedCount } = await supabase
     .from('job_applications')
     .select('*', { count: 'exact', head: true })
@@ -131,16 +135,18 @@ export async function computeWeeklyMetrics(): Promise<WeeklyMetricsReport> {
     .eq('status', 'replied')
     .gte('created_at', weekStartStr);
 
-  // Ghosting Rate (applications older than 14 days still marked 'applied')
+  // Ghosting Rate: of applications submitted more than 14 days ago, the share
+  // still sitting in 'applied' (or explicitly marked no_response).
   const { count: totalOlderApps } = await supabase
     .from('job_applications')
     .select('*', { count: 'exact', head: true })
-    .lte('created_at', fourteenDaysAgo.toISOString());
+    .in('status', SUBMITTED_STATUSES)
+    .lte('date_applied', fourteenDaysAgo.toISOString());
   const { count: ghostedApps } = await supabase
     .from('job_applications')
     .select('*', { count: 'exact', head: true })
-    .eq('status', 'applied')
-    .lte('created_at', fourteenDaysAgo.toISOString());
+    .in('status', ['applied', 'no_response'])
+    .lte('date_applied', fourteenDaysAgo.toISOString());
 
   const ghostingRate = percentage(ghostedApps || 0, totalOlderApps || 0);
   const emailReplyRate = percentage(outreachRepliedCount || 0, outreachSentCount || 0);

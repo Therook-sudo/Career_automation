@@ -58,8 +58,10 @@ export interface EmailOutreach {
   channel: 'email' | 'linkedin_dm';
   subject?: string;
   body: string;
-  status: 'scheduled' | 'sent' | 'replied' | 'bounced' | 'cancelled';
+  status: 'scheduled' | 'sent' | 'replied' | 'bounced' | 'cancelled' | 'failed';
   send_at: string;
+  send_attempts?: number;
+  last_error?: string | null;
   sent_at?: string;
   provider_message_id?: string | null;
   follow_up_sequence_id: number;
@@ -78,6 +80,7 @@ export interface Programme {
   duration?: string;
   main_link: string;
   notes?: string;
+  application_deadline?: string | null;
   created_at?: string;
 }
 

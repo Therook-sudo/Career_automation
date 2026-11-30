@@ -4,9 +4,8 @@ import { Programme } from '../types/database';
 /**
  * Featured MSc Programmes focusing on Cloud Engineering, Information Security & CS.
  *
- * These are curated seeds, not a live scrape. Real university deadlines should
- * be edited in the database (or supplied by a future feed adapter); the seed
- * deadline is only a planning placeholder.
+ * These are curated seeds, not a live scrape. They carry no deadline: set the
+ * real one with /deadline <school_id> YYYY-MM-DD.
  */
 const SEED_PROGRAMMES: Array<Omit<Programme, 'id' | 'created_at'>> = [
   {
@@ -62,9 +61,8 @@ const SEED_PROGRAMMES: Array<Omit<Programme, 'id' | 'created_at'>> = [
 /**
  * Seed & sourcing engine for programmes and scholarships.
  *
- * Idempotent: programme metadata is refreshed on every run, but an existing
- * scholarship deadline is preserved so restarts do not keep pushing deadlines
- * four months into the future.
+ * Idempotent: programme metadata is refreshed on every run; deadlines are
+ * never written here, so a deadline set with /deadline is preserved.
  */
 export async function runScholarshipSourcingPipeline(): Promise<{ programmesCount: number; scholarshipsCount: number }> {
   console.log('🔄 Running School & Scholarship Sourcing Sweep...');
@@ -138,9 +136,8 @@ export async function runScholarshipSourcingPipeline(): Promise<{ programmesCoun
         scholInserted++;
       }
     } else {
-      const deadlineDate = new Date();
-      deadlineDate.setMonth(deadlineDate.getMonth() + 4);
-
+      // No deadline on insert: the seeds have no real date, and a made-up one
+      // would drive checklist due dates. Set it with /deadline.
       const { error: insertError } = await supabase.from('scholarships').insert({
         programme_id: insertedProg.id,
         name: scholarshipName,
@@ -149,7 +146,7 @@ export async function runScholarshipSourcingPipeline(): Promise<{ programmesCoun
         coverage: 'Full Tuition + Monthly Stipend (€900 - €1,400) + Travel',
         eligibility_summary:
           'BSc in Computer Science / IT / DevOps background, High GPA, English Proficiency (IELTS 6.5+)',
-        deadline: deadlineDate.toISOString(),
+        deadline: null,
         application_link: applicationLink,
         tags: ['Erasmus', 'Fully Funded', 'Cloud', 'Security']
       });

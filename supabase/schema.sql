@@ -77,10 +77,12 @@ CREATE TABLE IF NOT EXISTS email_outreach (
     channel VARCHAR(50) DEFAULT 'email', -- 'email', 'linkedin_dm'
     subject VARCHAR(255),
     body TEXT NOT NULL,
-    status VARCHAR(50) DEFAULT 'scheduled', -- 'scheduled', 'sent', 'replied', 'bounced', 'cancelled'
+    status VARCHAR(50) DEFAULT 'scheduled', -- 'scheduled', 'sent', 'replied', 'bounced', 'cancelled', 'failed'
     send_at TIMESTAMP WITH TIME ZONE NOT NULL,
     sent_at TIMESTAMP WITH TIME ZONE,
     provider_message_id VARCHAR(255),
+    send_attempts INTEGER DEFAULT 0,
+    last_error TEXT,
     follow_up_sequence_id INTEGER DEFAULT 1, -- 1: initial, 2: reminder, 3: value-add, 4: breakup
     created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
 );
@@ -100,6 +102,7 @@ CREATE TABLE IF NOT EXISTS programmes (
     duration VARCHAR(50), -- e.g., '2 Years'
     main_link TEXT UNIQUE NOT NULL,
     notes TEXT,
+    application_deadline TIMESTAMP WITH TIME ZONE, -- real deadline, set with /deadline
     created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
 );
 
