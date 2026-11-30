@@ -10,6 +10,7 @@ dist/
 
 # Generated dashboard config
 dashboard/config.js
+dashboard/vendor/
 
 # Local/runtime artefacts
 *.log

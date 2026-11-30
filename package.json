@@ -7,7 +7,8 @@
     "build": "tsc",
     "start": "node dist/bot/index.js",
     "dev": "ts-node-dev --respawn --transpile-only src/bot/index.ts",
-    "db:migrate": "echo 'Run supabase/schema.sql in your Supabase SQL Editor'"
+    "db:migrate": "echo 'Run supabase/schema.sql in your Supabase SQL Editor'",
+    "dashboard:vendor": "node -e \"const fs=require('fs');fs.mkdirSync('dashboard/vendor',{recursive:true});fs.copyFileSync(require.resolve('@supabase/supabase-js/dist/umd/supabase.js'),'dashboard/vendor/supabase.js');console.log('Copied supabase.js to dashboard/vendor/')\""
   },
   "keywords": [
     "devops",
