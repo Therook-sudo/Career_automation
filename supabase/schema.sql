@@ -217,11 +217,15 @@ BEFORE UPDATE ON jobs
 FOR EACH ROW EXECUTE PROCEDURE update_updated_at_column();
 
 -- -------------------------------------------------------------------------
--- Row Level Security
+-- Row Level Security & privacy (same end state as migrations 001 + 003)
 --
--- The bot uses the service-role key, which bypasses RLS. The dashboard uses
--- the public anon key, so it is limited to public opportunity data plus two
--- sanitized views (no CV text, no email bodies, no contact emails).
+-- The bot uses the service-role key and n8n connects as the table owner;
+-- both bypass RLS. The anon key (public by design: it ships in the
+-- dashboard's config.js) can read nothing. The dashboard signs in with a
+-- Supabase Auth user, and only users listed in dashboard_owners can read.
+--
+-- After running this file: turn off public sign-ups in Supabase Auth, create
+-- your user, and INSERT its UID into dashboard_owners (see README).
 -- -------------------------------------------------------------------------
 ALTER TABLE jobs ENABLE ROW LEVEL SECURITY;
 ALTER TABLE job_applications ENABLE ROW LEVEL SECURITY;
@@ -234,25 +238,30 @@ ALTER TABLE tasks ENABLE ROW LEVEL SECURITY;
 ALTER TABLE metrics ENABLE ROW LEVEL SECURITY;
 ALTER TABLE user_profile ENABLE ROW LEVEL SECURITY;
 
-DROP POLICY IF EXISTS "Public read jobs" ON jobs;
-CREATE POLICY "Public read jobs" ON jobs
-    FOR SELECT TO anon, authenticated USING (true);
+-- Owner allow-list
+CREATE TABLE IF NOT EXISTS dashboard_owners (
+    user_id UUID PRIMARY KEY REFERENCES auth.users(id) ON DELETE CASCADE,
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+);
+ALTER TABLE dashboard_owners ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON dashboard_owners FROM anon, authenticated;
 
-DROP POLICY IF EXISTS "Public read programmes" ON programmes;
-CREATE POLICY "Public read programmes" ON programmes
-    FOR SELECT TO anon, authenticated USING (true);
+CREATE OR REPLACE FUNCTION public.is_owner()
+RETURNS BOOLEAN
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+    SELECT EXISTS (
+        SELECT 1 FROM public.dashboard_owners WHERE user_id = (SELECT auth.uid())
+    );
+$$;
+REVOKE EXECUTE ON FUNCTION public.is_owner() FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.is_owner() TO authenticated;
 
-DROP POLICY IF EXISTS "Public read scholarships" ON scholarships;
-CREATE POLICY "Public read scholarships" ON scholarships
-    FOR SELECT TO anon, authenticated USING (true);
-
--- Everything else is service-role only.
-REVOKE ALL ON user_profile, job_applications, scholarship_applications, contacts, email_outreach, tasks, metrics
-    FROM anon, authenticated;
-GRANT SELECT ON jobs, programmes, scholarships TO anon, authenticated;
-
--- Sanitized dashboard views. These expose only what the UI renders.
-CREATE OR REPLACE VIEW dashboard_applications AS
+-- Dashboard views. security_invoker makes them respect the caller's RLS.
+CREATE OR REPLACE VIEW dashboard_applications WITH (security_invoker = true) AS
 SELECT
     id,
     job_id,
@@ -262,7 +271,7 @@ SELECT
     created_at
 FROM job_applications;
 
-CREATE OR REPLACE VIEW dashboard_outreach AS
+CREATE OR REPLACE VIEW dashboard_outreach WITH (security_invoker = true) AS
 SELECT
     eo.id,
     eo.job_id,
@@ -279,4 +288,36 @@ FROM email_outreach eo
 LEFT JOIN contacts c ON c.id = eo.contact_id
 LEFT JOIN jobs j ON j.id = eo.job_id;
 
-GRANT SELECT ON dashboard_applications, dashboard_outreach TO anon, authenticated;
+-- Grants: nothing for anon; read-only for authenticated, filtered by policy.
+REVOKE ALL ON
+    jobs, job_applications, contacts, email_outreach, programmes, scholarships,
+    scholarship_applications, tasks, metrics, user_profile
+FROM anon, authenticated;
+REVOKE ALL ON dashboard_applications, dashboard_outreach FROM anon;
+GRANT SELECT ON jobs, job_applications, contacts, email_outreach, programmes, scholarships
+    TO authenticated;
+GRANT SELECT ON dashboard_applications, dashboard_outreach TO authenticated;
+
+DROP POLICY IF EXISTS "Owner read jobs" ON jobs;
+CREATE POLICY "Owner read jobs" ON jobs
+    FOR SELECT TO authenticated USING ((SELECT public.is_owner()));
+
+DROP POLICY IF EXISTS "Owner read job_applications" ON job_applications;
+CREATE POLICY "Owner read job_applications" ON job_applications
+    FOR SELECT TO authenticated USING ((SELECT public.is_owner()));
+
+DROP POLICY IF EXISTS "Owner read contacts" ON contacts;
+CREATE POLICY "Owner read contacts" ON contacts
+    FOR SELECT TO authenticated USING ((SELECT public.is_owner()));
+
+DROP POLICY IF EXISTS "Owner read email_outreach" ON email_outreach;
+CREATE POLICY "Owner read email_outreach" ON email_outreach
+    FOR SELECT TO authenticated USING ((SELECT public.is_owner()));
+
+DROP POLICY IF EXISTS "Owner read programmes" ON programmes;
+CREATE POLICY "Owner read programmes" ON programmes
+    FOR SELECT TO authenticated USING ((SELECT public.is_owner()));
+
+DROP POLICY IF EXISTS "Owner read scholarships" ON scholarships;
+CREATE POLICY "Owner read scholarships" ON scholarships
+    FOR SELECT TO authenticated USING ((SELECT public.is_owner()));

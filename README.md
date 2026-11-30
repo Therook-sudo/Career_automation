@@ -72,7 +72,7 @@ flowchart TD
 * ⏱️ **Funnel Velocity & Response Latency Analytics**: Calculates real average response speed (days to interview/offer/rejection) from `date_applied` to the latest `/status` change, and ghosting rates (applications submitted >14 days ago still `applied` or `no_response`).
 * 📊 **VPS Web Dashboard**: Responsive single-page Kanban application board (`Planning` ➔ `Applied` ➔ `Interviewing` ➔ `Offers/Closed`) with AI match scores and skill gaps. Configured at runtime from `SUPABASE_URL` + `SUPABASE_ANON_KEY`.
 * 📈 **Google Sheets Live Sync**: n8n workflow template to auto-sync Supabase data to a live Google Sheet every 15 minutes.
-* 🔒 **RLS-Protected Reads**: The browser dashboard uses the anon key and can only read public opportunity tables plus two sanitized views; CV text, contact emails, and email bodies are service-role only.
+* 🔒 **Private Dashboard**: The dashboard requires a Supabase Auth sign-in, and only accounts listed in `dashboard_owners` can read anything. The anon key (which is public by design) reads nothing.
 
 ---
 
@@ -148,9 +148,9 @@ metrics                  -- Weekly aggregated metrics & AI synthesis reports
 user_profile             -- Candidate baseline resume & skill profile
 ```
 
-*Full DDL script available in [`supabase/schema.sql`](supabase/schema.sql). Existing installations should also run [`supabase/migrations/001_hardening.sql`](supabase/migrations/001_hardening.sql), which adds scoring columns, unique application constraints, RLS policies, and the sanitized dashboard views, then [`supabase/migrations/002_bugfixes.sql`](supabase/migrations/002_bugfixes.sql), which adds outreach retry tracking and programme deadlines and cleans up placeholder scores, dates, and deadlines.*
+*Full DDL script available in [`supabase/schema.sql`](supabase/schema.sql). Existing installations should run the migrations in order: [`001_hardening.sql`](supabase/migrations/001_hardening.sql) (scoring columns, unique constraints, RLS, dashboard views), [`002_bugfixes.sql`](supabase/migrations/002_bugfixes.sql) (outreach retry tracking, programme deadlines, cleanup of placeholder data), and [`003_private_dashboard.sql`](supabase/migrations/003_private_dashboard.sql) (owner-only access).*
 
-The schema enables **Row Level Security** on every table. The Telegram bot uses the service-role key (bypasses RLS); the browser dashboard uses the anon key and is restricted to `jobs`, `programmes`, `scholarships`, `dashboard_applications`, and `dashboard_outreach`.
+The schema enables **Row Level Security** on every table. The Telegram bot uses the service-role key and n8n connects as the table owner; both bypass RLS. The anon role has no access at all. A signed-in user listed in `dashboard_owners` can read `jobs`, `programmes`, `scholarships`, `dashboard_applications` and `dashboard_outreach` (plus the base tables behind those views); nothing is writable from the browser.
 
 ---
 
@@ -218,8 +218,19 @@ GOOGLE_ALERTS_RSS_URLS=https://google.com/alerts/feeds/...
 
 `TELEGRAM_ALLOWED_USER_ID` is required: the bot refuses to start without it. The service-role key is server-side only — never put it in `dashboard/config.js`.
 
-### 5. Dashboard Configuration
-For local viewing, copy `dashboard/config.example.js` to `dashboard/config.js` and fill in your Supabase URL + **anon** key. In Docker, the dashboard container generates `config.js` from `SUPABASE_URL` and `SUPABASE_ANON_KEY` at startup.
+### 5. Dashboard Configuration & Login
+The dashboard is private: it shows a sign-in screen, and only your account can read data.
+
+1. Run [`supabase/migrations/003_private_dashboard.sql`](supabase/migrations/003_private_dashboard.sql) (already included in `schema.sql` for new installs).
+2. In Supabase, **Authentication > Sign In / Providers**: turn **off** "Allow new users to sign up".
+3. **Authentication > Users > Add user**: create your login with a strong password (tick auto-confirm).
+4. Copy the new user's UID and run in the SQL Editor:
+   ```sql
+   INSERT INTO dashboard_owners (user_id) VALUES ('<your-user-uid>');
+   ```
+5. Only serve the dashboard over **HTTPS** (e.g. `https://pipeline.yourdomain.com` behind host Nginx + TLS), since the password is sent from the browser.
+
+For local viewing, copy `dashboard/config.example.js` to `dashboard/config.js`, fill in your Supabase URL + **anon** key, run `npm run dashboard:vendor` (copies the Supabase browser client into `dashboard/vendor/`), and serve the `dashboard/` folder over HTTP. In Docker, the dashboard container generates `config.js` from `SUPABASE_URL` and `SUPABASE_ANON_KEY` at startup, and the image build vendors a pinned `@supabase/supabase-js` instead of loading it from a CDN.
 
 ### 6. Run Locally
 ```bash
@@ -273,7 +284,7 @@ The secret is accepted only in the `x-webhook-secret` header (not as a `?secret=
 3. **Auto-Stop Sequences**: The `/webhooks/outreach` endpoint marks replies and cancels pending follow-ups; bounced messages are marked and never retried automatically. Failed API sends are retried with backoff, then marked `failed`.
 4. **No Fabricated Recruiter Emails**: `/outreach` proposes a contact but refuses to send until you supply a verified address, avoiding bounce damage.
 5. **Scraping Compliance**: Uses official RSS feeds, the RemoteOK public API, and Google Alerts XML streams; no headless-browser bypass of bot protection.
-6. **Least-Privilege Dashboard**: The anon key can only read public opportunity data and sanitized dashboard views; sensitive tables are service-role only.
+6. **Private Dashboard**: The anon key reads nothing; the dashboard requires sign-in and an entry in `dashboard_owners`. Sensitive tables are never exposed to the browser.
 7. **Fail-Closed Bot Auth**: The bot will not start without `TELEGRAM_ALLOWED_USER_ID`.
 
 ---

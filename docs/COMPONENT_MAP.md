@@ -379,6 +379,7 @@ Every command advertised in `/help` now has a registered handler:
 * **Context**: The previous dashboard shipped with a placeholder project URL and a service-role key pattern that would expose CV text, contact emails, and email bodies if copied into the browser.
 * **Decision**: Enable RLS on every table. The bot keeps the service-role key server-side. The dashboard uses the anon key and may only read `jobs`, `programmes`, `scholarships`, `dashboard_applications`, and `dashboard_outreach`. The views intentionally omit CV text, tailored summaries, contact emails, and email bodies.
 * **Consequences**: A leaked dashboard key cannot read sensitive personal data. Any new dashboard feature must go through a view or a public table, which is a deliberate friction point.
+* **Superseded in part by migration 003**: the anon key turned out to expose the pipeline itself (jobs, match notes, outreach subjects) to anyone who loaded `config.js`. The anon role now reads nothing; the dashboard signs in with Supabase Auth and RLS allows reads only for users in `dashboard_owners` (checked by `public.is_owner()`). The views run with `security_invoker` so those policies apply to them.
 
 ### ADR-007: Never Fabricate Recruiter Email Addresses
 * **Context**: Guessed addresses such as `recruiting@company.com` produce hard bounces, which damage domain reputation and can suspend a Resend account.

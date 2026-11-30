@@ -4,7 +4,9 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Autonomous Pipeline Dashboard - DevOps & Scholarships</title>
-  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+  <!-- Served locally: the Docker build vendors a pinned version (see dashboard/Dockerfile);
+       for local viewing run `npm run dashboard:vendor`. -->
+  <script src="vendor/supabase.js"></script>
   <style>
     :root {
       --bg: #0d1117;
@@ -57,6 +59,17 @@
     .banner { display: none; padding: 12px 16px; border-radius: 8px; margin-bottom: 16px; font-size: 14px; border: 1px solid rgba(248, 81, 73, 0.5); background: rgba(248, 81, 73, 0.1); color: #ffa198; }
     .banner.visible { display: block; }
     .muted { color: #8b949e; font-size: 13px; }
+
+    /* Sign-in */
+    .login-card { max-width: 360px; margin: 48px auto; background: var(--card-bg); border: 1px solid var(--border); border-radius: 8px; padding: 24px; }
+    .login-card h2 { color: var(--text-heading); font-size: 18px; margin-bottom: 4px; }
+    .login-card label { display: block; font-size: 13px; margin: 14px 0 6px; }
+    .login-card input { width: 100%; padding: 8px 10px; border-radius: 6px; border: 1px solid var(--border); background: var(--bg); color: var(--text-heading); font-size: 14px; }
+    .login-card button { width: 100%; margin-top: 18px; padding: 9px; border-radius: 6px; border: 1px solid var(--primary); background: var(--primary); color: #fff; font-weight: 600; cursor: pointer; }
+    .login-card button:hover { background: var(--primary-hover); }
+    .login-card button:disabled { opacity: 0.6; cursor: wait; }
+    .header-actions { display: flex; gap: 8px; }
+    [hidden] { display: none !important; }
   </style>
 </head>
 <body>
@@ -66,11 +79,26 @@
       <h1>🚀 Career & Scholarship Pipeline Dashboard</h1>
       <p class="muted" style="margin-top: 4px;">DevOps / Cloud Applications + International MSc Tracker · <span id="last-refresh">not loaded</span></p>
     </div>
-    <button class="tab-btn" id="refresh-btn">🔄 Refresh Data</button>
+    <div class="header-actions">
+      <button class="tab-btn" id="refresh-btn" hidden>🔄 Refresh Data</button>
+      <button class="tab-btn" id="signout-btn" hidden>Sign out</button>
+    </div>
   </header>
 
   <div id="config-error" class="banner"></div>
 
+  <!-- Sign-in: data is only readable by a signed-in owner (see migration 003) -->
+  <form id="login-form" class="login-card" hidden>
+    <h2>Sign in</h2>
+    <p class="muted">This dashboard is private.</p>
+    <label for="login-email">Email</label>
+    <input id="login-email" type="email" autocomplete="username" required>
+    <label for="login-password">Password</label>
+    <input id="login-password" type="password" autocomplete="current-password" required>
+    <button type="submit" id="login-submit">Sign in</button>
+  </form>
+
+  <div id="app" hidden>
   <!-- Stats Bar -->
   <div class="stats-grid">
     <div class="stat-card">
@@ -155,6 +183,8 @@
     </table>
   </div>
 
+  </div>
+
   <script src="config.js"></script>
   <script>
     const config = window.__PIPELINE_CONFIG__ || {};
@@ -192,12 +222,69 @@
     const hasPlaceholder = !url || !key || /YOUR_|your-project|example\.com/i.test(url + key);
 
     if (typeof supabase === 'undefined') {
-      showConfigError('The Supabase JavaScript CDN failed to load. Check the browser network tab and your CSP settings.');
+      showConfigError('vendor/supabase.js failed to load. In Docker it is added by the image build; locally run `npm run dashboard:vendor`.');
     } else if (hasPlaceholder || !/^https:\/\/.+\.supabase\.co\/?$/.test(url)) {
       showConfigError('Dashboard is not configured. Create dashboard/config.js (local) or set SUPABASE_URL and SUPABASE_ANON_KEY for the dashboard container.');
     } else {
       supabaseClient = supabase.createClient(url, key);
     }
+
+    const loginForm = document.getElementById('login-form');
+    const appRoot = document.getElementById('app');
+    const refreshButton = document.getElementById('refresh-btn');
+    const signoutButton = document.getElementById('signout-btn');
+
+    // The anon key reads nothing (migration 003): every query needs a signed-in
+    // user who is listed in dashboard_owners.
+    function showSignedOut() {
+      appRoot.hidden = true;
+      refreshButton.hidden = true;
+      signoutButton.hidden = true;
+      loginForm.hidden = false;
+      document.getElementById('last-refresh').textContent = 'signed out';
+    }
+
+    async function showSignedIn() {
+      const { data: isOwner, error } = await supabaseClient.rpc('is_owner');
+      if (error || isOwner !== true) {
+        showSignedOut();
+        showConfigError(
+          error
+            ? 'Could not verify access: ' + error.message + ' (has supabase/migrations/003_private_dashboard.sql been run?)'
+            : 'Signed in, but this account is not in dashboard_owners. Add its user ID in Supabase.'
+        );
+        return;
+      }
+      loginForm.hidden = true;
+      appRoot.hidden = false;
+      refreshButton.hidden = false;
+      signoutButton.hidden = false;
+      await refreshData();
+    }
+
+    loginForm.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      if (!supabaseClient) return;
+      const submit = document.getElementById('login-submit');
+      submit.disabled = true;
+      configError.classList.remove('visible');
+      const { error } = await supabaseClient.auth.signInWithPassword({
+        email: document.getElementById('login-email').value.trim(),
+        password: document.getElementById('login-password').value
+      });
+      submit.disabled = false;
+      document.getElementById('login-password').value = '';
+      if (error) {
+        showConfigError('Sign-in failed: ' + error.message);
+        return;
+      }
+      await showSignedIn();
+    });
+
+    signoutButton.addEventListener('click', async () => {
+      await supabaseClient.auth.signOut();
+      showSignedOut();
+    });
 
     function showTab(tabName, button) {
       document.querySelectorAll('.tab-btn[data-tab]').forEach((element) => element.classList.remove('active'));
@@ -211,7 +298,7 @@
     document.querySelectorAll('.tab-btn[data-tab]').forEach((button) => {
       button.addEventListener('click', () => showTab(button.dataset.tab, button));
     });
-    document.getElementById('refresh-btn').addEventListener('click', refreshData);
+    refreshButton.addEventListener('click', refreshData);
 
     async function refreshData() {
       if (!supabaseClient) return;
@@ -339,7 +426,17 @@
       `).join('');
     }
 
-    refreshData();
+    // Restore a saved session (supabase-js keeps it in localStorage), and
+    // follow sign-outs or expired sessions from other tabs.
+    if (supabaseClient) {
+      supabaseClient.auth.getSession().then(({ data }) => {
+        if (data.session) showSignedIn();
+        else showSignedOut();
+      });
+      supabaseClient.auth.onAuthStateChange((event) => {
+        if (event === 'SIGNED_OUT') showSignedOut();
+      });
+    }
   </script>
 </body>
 </html>
