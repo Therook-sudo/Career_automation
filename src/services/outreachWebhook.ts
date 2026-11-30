@@ -132,24 +132,34 @@ async function handleBounce(payload: OutreachWebhookPayload): Promise<number> {
  *
  * Protect it with OUTREACH_WEBHOOK_SECRET. Point your inbound-email provider
  * (or a forwarding rule) at POST /webhooks/outreach.
+ *
+ * The server always runs, because GET /health is what Docker's healthcheck
+ * and the deploy script use to decide whether a new release is up. It is only
+ * started once Telegram has authenticated the bot, so "healthy" means the bot
+ * is really connected. Without OUTREACH_WEBHOOK_SECRET the webhook route
+ * answers 404 and only /health is served.
  */
-export function startOutreachWebhookServer(): http.Server | null {
-  const secret = process.env.OUTREACH_WEBHOOK_SECRET;
+export function startOutreachWebhookServer(): http.Server {
+  const secret = process.env.OUTREACH_WEBHOOK_SECRET || '';
   const port = Number(process.env.OUTREACH_WEBHOOK_PORT || 3001);
+  const startedAt = Date.now();
 
   if (!secret) {
-    console.log('ℹ️ OUTREACH_WEBHOOK_SECRET not set; reply/bounce webhook is disabled.');
-    return null;
+    console.log('ℹ️ OUTREACH_WEBHOOK_SECRET not set; reply/bounce webhook is disabled (health endpoint still served).');
   }
 
   const server = http.createServer(async (req, res) => {
     const requestUrl = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
 
     if (req.method === 'GET' && requestUrl.pathname === '/health') {
-      return sendJson(res, 200, { ok: true });
+      return sendJson(res, 200, {
+        ok: true,
+        uptime_s: Math.round((Date.now() - startedAt) / 1000),
+        webhook: Boolean(secret)
+      });
     }
 
-    if (req.method !== 'POST' || requestUrl.pathname !== '/webhooks/outreach') {
+    if (!secret || req.method !== 'POST' || requestUrl.pathname !== '/webhooks/outreach') {
       return sendJson(res, 404, { error: 'Not found' });
     }
 
@@ -182,7 +192,9 @@ export function startOutreachWebhookServer(): http.Server | null {
   });
 
   server.listen(port, '0.0.0.0', () => {
-    console.log(`🔔 Outreach webhook listening on port ${port} at POST /webhooks/outreach`);
+    console.log(
+      `🔔 HTTP server on port ${port}: GET /health${secret ? ', POST /webhooks/outreach' : ''}`
+    );
   });
 
   return server;

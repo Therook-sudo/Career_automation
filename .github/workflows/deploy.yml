@@ -3,16 +3,18 @@ name: CI & Deploy to VPS
 on:
   push:
     branches: [main]
+    # Docs and the manually imported n8n workflow don't change what runs on the
+    # VPS, so pushing only those doesn't rebuild or restart anything.
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - 'n8n/**'
+  # Every PR is checked, including PRs stacked on other feature branches.
   pull_request:
-    branches: [main]
   workflow_dispatch:
 
 permissions:
   contents: read
-
-concurrency:
-  group: production-deploy
-  cancel-in-progress: false
 
 jobs:
   build:
@@ -37,12 +39,24 @@ jobs:
       - name: Validate n8n workflow JSON
         run: node -e "JSON.parse(require('fs').readFileSync('n8n/google_sheets_sync_workflow.json','utf8')); console.log('n8n workflow JSON is valid')"
 
+      - name: Check deploy script syntax
+        run: bash -n deploy/deploy.sh
+
+      - name: Validate docker-compose file
+        run: |
+          touch .env
+          docker compose config --quiet
+
   deploy:
     name: Deploy to Contabo VPS
     needs: build
     if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     environment: production
+    # Only one deploy at a time; a newer push waits for the running one.
+    concurrency:
+      group: production-deploy
+      cancel-in-progress: false
     steps:
       - name: Deploy over SSH
         uses: appleboy/ssh-action@v1.0.3
@@ -53,10 +67,9 @@ jobs:
           passphrase: ${{ secrets.SERVER_SSH_PASSPHRASE }}
           password: ${{ secrets.SERVER_PASSWORD }}
           port: ${{ secrets.SERVER_PORT || 22 }}
+          command_timeout: 30m
           script: |
             set -e
-            echo "🚀 Starting Deployment on VPS..."
-
             TARGET_DIR="/root/career_automation"
 
             if [ ! -d "$TARGET_DIR/.git" ]; then
@@ -66,6 +79,7 @@ jobs:
             fi
 
             cd "$TARGET_DIR"
+            PREV_SHA="$(git rev-parse HEAD)"
 
             echo "📥 Fetching latest main..."
             git fetch --prune origin main
@@ -81,14 +95,4 @@ jobs:
               echo "⚠️ ENV_FILE secret is empty; using the .env already on the server."
             fi
 
-            echo "🐳 Building and restarting Docker containers..."
-            docker compose down --remove-orphans || true
-            docker compose up -d --build --remove-orphans
-
-            echo "⏳ Waiting for bot container..."
-            sleep 10
-            docker inspect -f '{{.State.Running}}' pipeline_bot | grep -q true
-            docker compose ps
-
-            echo "✅ Deployment successful"
-            docker image prune -f
+            bash deploy/deploy.sh "$PREV_SHA"

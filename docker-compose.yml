@@ -1,6 +1,10 @@
 services:
   n8n:
-    image: docker.n8n.io/n8nio/n8n:latest
+    # Pinned: a floating "latest" could upgrade n8n (and migrate its database
+    # irreversibly) the next time the image is pulled. Set N8N_VERSION in .env
+    # to the version already running (`docker exec n8n_pipeline n8n --version`)
+    # and bump it deliberately.
+    image: docker.n8n.io/n8nio/n8n:${N8N_VERSION:-latest}
     container_name: n8n_pipeline
     restart: unless-stopped
     ports:
@@ -23,26 +27,36 @@ services:
 
   telegram_bot:
     build: .
+    image: career-pipeline-bot:local
     container_name: pipeline_bot
     restart: unless-stopped
     init: true
+    # Telegram allows only one polling client per bot token, so the old
+    # container must stop before the new one starts (compose's default).
+    stop_grace_period: 20s
     env_file:
       - .env
     environment:
       - NODE_ENV=production
     ports:
-      # Inbound reply/bounce webhook. Put this behind host Nginx + TLS if you
-      # expose it publicly; otherwise leave it localhost-only. Host port 3011 avoids
-      # collisions with other services already using 3001 on the VPS.
+      # Health endpoint + inbound reply/bounce webhook. Host Nginx proxies
+      # /webhooks/outreach here; keep it bound to localhost. Host port 3011
+      # avoids collisions with other services already using 3001 on the VPS.
       - "127.0.0.1:3011:3001"
     volumes:
       # Allows editing config/google_alerts.txt without rebuilding the image.
       - ./config:/app/config:ro
-    depends_on:
-      - n8n
+    healthcheck:
+      # /health is served only after Telegram has authenticated the bot.
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3001/health >/dev/null || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 40s
 
   web_dashboard:
     build: ./dashboard
+    image: career-pipeline-dashboard:local
     container_name: pipeline_dashboard
     restart: unless-stopped
     ports:

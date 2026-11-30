@@ -239,21 +239,30 @@ npm run dev
 
 ---
 
-## 🐳 One-Command Docker VPS Deployment
+## 🐳 Docker VPS Deployment
 
-Deploy the entire stack (Telegram Bot, Self-Hosted n8n, Nginx Web Dashboard) to your **Contabo / Hetzner VPS**:
+The stack (Telegram bot, self-hosted n8n, Nginx web dashboard) runs with Docker Compose behind the host's Nginx + TLS.
 
-```bash
-docker compose up -d --build
-```
+### Automatic deploys
+Every push to `main` (except docs-only, `*.md` or `n8n/` changes) runs CI and then deploys over SSH via [`deploy/deploy.sh`](deploy/deploy.sh):
 
-### Server Ports & Subdomains:
-* 🤖 **Telegram Bot**: Listens 24/7 in background (`pipeline_bot`).
-* 🔔 **Outreach Webhook**: `127.0.0.1:3011` (`POST /webhooks/outreach`, `GET /health`).
-* 💻 **Web Dashboard**: Access at `http://YOUR_VPS_IP:8080` (or `pipeline.yourdomain.com`).
-* ⚙️ **n8n Automation**: Access at `http://YOUR_VPS_IP:5678` (or `n8n.yourdomain.com`).
+1. **Build first:** new images are built while the current containers keep serving.
+2. **Swap only what changed:** `docker compose up -d` recreates only services whose image or config changed. A bot-only change restarts the bot for a few seconds; n8n and the dashboard stay up. There is no `docker compose down`.
+3. **Health-gated:** the deploy waits for the bot's `/health` check, which only passes once Telegram has authenticated the bot.
+4. **Automatic rollback:** if the new release never turns healthy, the server checks out the previous commit, rebuilds, restarts, and the GitHub run is marked failed.
+5. **Telegram notice:** you get a message on success, rollback, or failure, listing any **new SQL migrations** you still need to run in Supabase.
 
-The dashboard image is built from `dashboard/Dockerfile`; `SUPABASE_URL` + `SUPABASE_ANON_KEY` are injected at container start. To expose the webhook publicly, proxy `https://pipeline.therook.xyz/webhooks/outreach` to `127.0.0.1:3011` in host Nginx and set `OUTREACH_WEBHOOK_SECRET`.
+To deploy by hand on the server: `cd /root/career_automation && bash deploy/deploy.sh "$(git rev-parse HEAD)"`.
+
+**Pin n8n:** set `N8N_VERSION` in `.env` (or the `ENV_FILE` secret) to the version already running (`docker exec n8n_pipeline n8n --version`). n8n migrates its database on upgrade and cannot be downgraded, so bump it deliberately.
+
+### Server Ports & Subdomains
+* 🤖 **Telegram Bot**: `pipeline_bot`, health at `127.0.0.1:3011/health` (internal only).
+* 🔔 **Outreach Webhook**: `https://pipeline.therook.xyz/webhooks/outreach` → `127.0.0.1:3011` (enabled when `OUTREACH_WEBHOOK_SECRET` is set).
+* 💻 **Web Dashboard**: `https://pipeline.therook.xyz` → `127.0.0.1:8080` (private, sign-in required).
+* ⚙️ **n8n Automation**: `https://n8n.therook.xyz` → `127.0.0.1:5678`.
+
+Every port is bound to `127.0.0.1`; only the host Nginx is public. Reference host Nginx sites (TLS via certbot, HSTS, WebSocket support for n8n) are in [`deploy/nginx/`](deploy/nginx/). The dashboard container sets its own Content-Security-Policy and security headers ([`dashboard/nginx.conf`](dashboard/nginx.conf)).
 
 ### Reply/Bounce Webhook Contract
 
