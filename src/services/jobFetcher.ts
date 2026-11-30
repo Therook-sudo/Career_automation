@@ -96,12 +96,24 @@ function canonicalizeUrl(rawUrl: string): string | null {
   }
 }
 
+const TITLE_KEYWORD_PATTERNS = TITLE_KEYWORDS.map(
+  (keyword) => new RegExp(`\\b${keyword.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i')
+);
+
 /**
- * Evaluates whether a job title & description match the user's DevOps/Cloud focus.
+ * Evaluates whether a job title matches the user's DevOps/Cloud focus.
+ *
+ * Only the title is checked, on word boundaries: words like "cloud" and
+ * "platform" appear in nearly every job description, so matching the
+ * description let unrelated roles through, and a plain substring check let
+ * "sre" match inside other words.
  */
-function isRelevantJob(title: string, description: string = ''): boolean {
-  const combinedText = `${title} ${description}`.toLowerCase();
-  return TITLE_KEYWORDS.some((keyword) => combinedText.includes(keyword));
+function isRelevantJob(title: string): boolean {
+  return TITLE_KEYWORD_PATTERNS.some((pattern) => pattern.test(title));
+}
+
+function mentionsRemote(text: string): boolean {
+  return /\bremote\b|\bwork from home\b|\bwfh\b/i.test(text);
 }
 
 /**
@@ -131,7 +143,7 @@ async function fetchRemoteOKJobs(): Promise<Partial<Job>[]> {
       const title = stripHtml(item.position || item.title || '');
       const description = stripHtml(item.description || '');
 
-      if (!isRelevantJob(title, description)) continue;
+      if (!isRelevantJob(title)) continue;
 
       const jobUrl = canonicalizeUrl(
         item.url || item.apply_url || `https://remoteok.com/remote-jobs/${item.id}`
@@ -197,7 +209,7 @@ async function fetchWeWorkRemotelyJobs(): Promise<Partial<Job>[]> {
         cleanTitle = parts.slice(1).join(':').trim();
       }
 
-      if (!isRelevantJob(cleanTitle, description)) continue;
+      if (!isRelevantJob(cleanTitle)) continue;
 
       const jobUrl = canonicalizeUrl(item.link || item.guid || `https://weworkremotely.com/jobs/${item.id}`);
       if (!jobUrl) continue;
@@ -307,13 +319,13 @@ async function fetchGoogleAlertsJobs(): Promise<Partial<Job>[]> {
             company = parts.slice(1).join(' | ').trim();
           }
 
-          if (!isRelevantJob(rawTitle, description)) continue;
+          if (!isRelevantJob(rawTitle)) continue;
 
           allResults.push({
             title: title || 'DevOps Opportunity',
             company,
-            location: 'Remote / Unspecified',
-            is_remote: true,
+            location: mentionsRemote(`${rawTitle} ${description}`) ? 'Remote' : 'Unspecified',
+            is_remote: mentionsRemote(`${rawTitle} ${description}`),
             tech_stack_tags: extractTechTags(rawTitle, description),
             source: 'Google Alerts',
             job_url: jobUrl,

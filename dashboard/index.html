@@ -175,6 +175,7 @@
     }
 
     function starsFor(score) {
+      if (score == null) return 'Unscored';
       const value = Math.min(5, Math.max(1, Math.round(Number(score) || 1)));
       return '⭐'.repeat(value);
     }

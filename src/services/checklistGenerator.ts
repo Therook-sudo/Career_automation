@@ -19,7 +19,16 @@ function normalizePriority(value: unknown): ChecklistTask['priority'] {
 /**
  * AI Checklist & Requirement Parser for MSc Programmes & Scholarships.
  */
-export async function generateScholarshipChecklist(programmeId: string): Promise<Task[]> {
+export interface ChecklistResult {
+  tasks: Task[];
+  /** false when open tasks already existed and were returned instead. */
+  created: boolean;
+  deadline: Date;
+  /** true when no real deadline is stored and a 3-month horizon was used. */
+  deadlineEstimated: boolean;
+}
+
+export async function generateScholarshipChecklist(programmeId: string): Promise<ChecklistResult> {
   const { data: programme, error } = await supabase
     .from('programmes')
     .select('*')
@@ -40,7 +49,7 @@ export async function generateScholarshipChecklist(programmeId: string): Promise
 
   let scholApp = existingApp;
   if (!scholApp) {
-    const { data: newApp } = await supabase
+    const { data: newApp, error: appError } = await supabase
       .from('scholarship_applications')
       .insert({
         programme_id: programmeId,
@@ -49,11 +58,15 @@ export async function generateScholarshipChecklist(programmeId: string): Promise
       })
       .select()
       .single();
+    if (appError || !newApp) {
+      throw new Error(`Could not create application record: ${appError?.message || 'unknown error'}`);
+    }
     scholApp = newApp;
   }
+  const applicationId: string = scholApp!.id;
 
-  // Prefer the real scholarship deadline when one exists; otherwise use a
-  // three-month planning horizon so tasks are still scheduled.
+  // Deadline priority: the programme's own deadline (set with /deadline), then
+  // the linked scholarship's, then a three-month planning estimate.
   const { data: linkedScholarship } = await supabase
     .from('scholarships')
     .select('deadline')
@@ -63,9 +76,24 @@ export async function generateScholarshipChecklist(programmeId: string): Promise
     .limit(1)
     .maybeSingle();
 
-  const targetDeadline = linkedScholarship?.deadline ? new Date(linkedScholarship.deadline) : new Date();
-  if (!linkedScholarship?.deadline) {
+  const knownDeadline = programme.application_deadline || linkedScholarship?.deadline || null;
+  const deadlineEstimated = !knownDeadline;
+  const targetDeadline = knownDeadline ? new Date(knownDeadline) : new Date();
+  if (deadlineEstimated) {
     targetDeadline.setMonth(targetDeadline.getMonth() + 3);
+  }
+
+  // Idempotency: running /checklist again returns the open tasks instead of
+  // inserting a duplicate set.
+  const { data: openTasks } = await supabase
+    .from('tasks')
+    .select('*')
+    .eq('entity_type', 'scholarship')
+    .eq('entity_id', applicationId)
+    .in('status', ['pending', 'in_progress'])
+    .order('due_date', { ascending: true });
+  if (openTasks && openTasks.length > 0) {
+    return { tasks: openTasks as Task[], created: false, deadline: targetDeadline, deadlineEstimated };
   }
 
   let tasksToCreate: ChecklistTask[] = [];
@@ -124,12 +152,14 @@ Output ONLY a valid JSON array of tasks matching this schema:
 
     const dueDate = new Date(targetDeadline);
     dueDate.setDate(dueDate.getDate() - (Number(item.bufferDaysBeforeDeadline) || 15));
+    // A buffer larger than the time left would put the task in the past.
+    if (dueDate.getTime() < Date.now()) dueDate.setTime(Date.now());
 
     const { data: taskData, error: taskError } = await supabase
       .from('tasks')
       .insert({
         entity_type: 'scholarship',
-        entity_id: scholApp?.id || programmeId,
+        entity_id: applicationId,
         description: item.description,
         due_date: dueDate.toISOString(),
         status: 'pending',
@@ -145,5 +175,5 @@ Output ONLY a valid JSON array of tasks matching this schema:
     }
   }
 
-  return insertedTasks;
+  return { tasks: insertedTasks, created: true, deadline: targetDeadline, deadlineEstimated };
 }

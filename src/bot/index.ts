@@ -58,6 +58,7 @@ bot.start((ctx) => {
       `• /jobs_remote - Browse remote-only roles\n` +
       `• /fetch_jobs - Pull fresh jobs from RSS feeds now\n` +
       `• /apply <job_id> - Tailor CV for a specific job\n` +
+      `• /status <job_id> <status> - Mark applied, interview, offer...\n` +
       `• /prep <job_id> - Generate STAR Method interview prep\n` +
       `• /answer <job_id> <q> - Generate portal form answer\n` +
       `• /outreach <job_id> [email] - Draft & schedule cold email\n` +
@@ -69,6 +70,7 @@ bot.start((ctx) => {
       `• /sop <school_id> - Generate Statement of Purpose (SOP)\n` +
       `• /sop_sample <text> - Save your writing style guide\n` +
       `• /tasks - View active application tasks\n` +
+      `• /done <task_id> - Mark a task completed\n` +
       `• /resume - View or update your base CV profile\n` +
       `• /help - Full command list`,
     { parse_mode: 'Markdown' }
@@ -87,6 +89,7 @@ bot.help((ctx) => {
       `• /fetch_jobs - Run automated job scrapers now\n` +
       `• /check_liveness - Verify open job links & mark expired as closed\n` +
       `• /apply <job_id> - Tailor CV & create application record\n` +
+      `• /status <job_id> <status> - planning, applied, interview, offer, rejected, no\\_response\n` +
       `• /prep <job_id> - STAR Method interview prep stories\n` +
       `• /answer <job_id> <question> - Answer portal form questions\n` +
       `• /outreach <job_id> [email] - Discover recruiter & schedule email\n` +
@@ -96,14 +99,18 @@ bot.help((ctx) => {
       `• /scholarships - Show fully-funded scholarships\n` +
       `• /fetch_schools - Run school sourcing sweep\n` +
       `• /checklist <school_id> - Generate AI task checklist\n` +
+      `• /deadline <school_id> YYYY-MM-DD - Store the real application deadline\n` +
       `• /sop <school_id> - Generate Statement of Purpose (SOP)\n` +
       `• /sop_sample <text> - Save your personal SOP writing style guide\n\n` +
       `*Unified Tools*:\n` +
       `• /dashboard - Live 7-day pipeline summary\n` +
       `• /tasks - Daily tasks & deadline checklist\n` +
+      `• /done <task_id> - Mark a task completed\n` +
       `• /report - Weekly AI synthesis & funnel velocity digest\n` +
       `• /resume - View your base CV profile\n` +
-      `• /resume update <text> - Replace your base CV profile`,
+      `• /resume update <text> - Replace your base CV profile\n` +
+      `• /resume name <full name> - Name used to sign emails & SOPs\n` +
+      `• /resume headline <text> - One-line professional headline`,
     { parse_mode: 'Markdown' }
   );
 });
@@ -164,7 +171,7 @@ bot.command('dashboard', async (ctx) => {
     const { count: appliedCount } = await supabase
       .from('job_applications')
       .select('*', { count: 'exact', head: true })
-      .eq('status', 'applied');
+      .in('status', SUBMITTED_STATUSES);
     const { count: interviewsCount } = await supabase
       .from('job_applications')
       .select('*', { count: 'exact', head: true })
@@ -352,6 +359,68 @@ bot.command('apply', async (ctx) => {
   }
 });
 
+const APPLICATION_STATUSES = ['planning', 'applied', 'interview', 'offer', 'rejected', 'no_response'] as const;
+const SUBMITTED_STATUSES = ['applied', 'interview', 'offer', 'rejected', 'no_response'];
+
+// /status <job_id> <status> - move an application through the funnel
+bot.command('status', async (ctx) => {
+  const [, jobId, rawStatus] = ctx.message.text.trim().split(/\s+/);
+  const status = rawStatus?.toLowerCase().replace('-', '_');
+
+  if (!jobId || !status || !(APPLICATION_STATUSES as readonly string[]).includes(status)) {
+    return ctx.reply(
+      `⚠️ Usage: \`/status <job_id> <status>\`\nStatus is one of: ${APPLICATION_STATUSES.map((s) => `\`${s}\``).join(', ')}`,
+      { parse_mode: 'Markdown' }
+    );
+  }
+
+  try {
+    const { data: job } = await supabase.from('jobs').select('id, title, company').eq('id', jobId).maybeSingle();
+    if (!job) {
+      return ctx.reply(`⚠️ Job \`${escapeMarkdown(jobId)}\` not found.`, { parse_mode: 'Markdown' });
+    }
+
+    const now = new Date().toISOString();
+    const { data: existing, error: lookupError } = await supabase
+      .from('job_applications')
+      .select('id, date_applied')
+      .eq('job_id', jobId)
+      .maybeSingle();
+    if (lookupError) throw lookupError;
+
+    // date_applied is the real submission date: set it the first time the
+    // application leaves 'planning', and never move it afterwards.
+    const dateApplied =
+      existing?.date_applied || (SUBMITTED_STATUSES.includes(status) ? now : null);
+
+    if (existing) {
+      const { error } = await supabase
+        .from('job_applications')
+        .update({ status, last_update: now, date_applied: dateApplied })
+        .eq('id', existing.id);
+      if (error) throw error;
+    } else {
+      const { error } = await supabase.from('job_applications').insert({
+        job_id: jobId,
+        status,
+        application_channel: 'portal',
+        date_applied: dateApplied,
+        last_update: now
+      });
+      if (error) throw error;
+    }
+
+    return ctx.reply(
+      `✅ *${escapeMarkdown(job.title)}* @ ${escapeMarkdown(job.company)} is now *${status.replace('_', ' ')}*.` +
+        (dateApplied ? `\n📅 Applied: ${new Date(dateApplied).toLocaleDateString()}` : ''),
+      { parse_mode: 'Markdown' }
+    );
+  } catch (error: any) {
+    console.error('Status command error:', error);
+    return ctx.reply(`⚠️ Failed to update status: ${escapeMarkdown(error.message)}`);
+  }
+});
+
 // /prep <job_id> command - STAR Method Interview Prep
 bot.command('prep', async (ctx) => {
   const jobId = ctx.message.text.split(' ')[1]?.trim();
@@ -442,8 +511,23 @@ bot.command('outreach', async (ctx) => {
       .from('jobs')
       .select('company, title')
       .eq('id', jobId)
-      .single();
-    const company = job?.company || 'Target Company';
+      .maybeSingle();
+    if (!job) {
+      return ctx.reply(`⚠️ Job \`${escapeMarkdown(jobId)}\` not found. Use /jobs to see valid IDs.`, {
+        parse_mode: 'Markdown'
+      });
+    }
+    const company = job.company || 'Unknown';
+
+    // Emails are signed with the profile name; never send one signed "Candidate".
+    const profile = await getBaseProfile();
+    const fullName = profile?.full_name?.trim() || '';
+    if (!fullName || ['candidate', 'devops candidate'].includes(fullName.toLowerCase())) {
+      return ctx.reply(
+        '⚠️ Set the name your emails are signed with first:\n`/resume name Your Full Name`',
+        { parse_mode: 'Markdown' }
+      );
+    }
 
     const contact = await findOrProposeContact(company, 'DevOps', suppliedEmail || undefined);
     if (!contact.email) {
@@ -561,7 +645,7 @@ bot.command('scholarships', async (ctx) => {
       message += `${idx + 1}. *${escapeMarkdown(schol.name)}*\n`;
       message += `🏛 Provider: ${escapeMarkdown(schol.provider)} (${escapeMarkdown(schol.country || '—')})\n`;
       message += `💰 Coverage: ${escapeMarkdown(schol.coverage)}\n`;
-      message += `📅 Deadline: ${schol.deadline ? new Date(schol.deadline).toLocaleDateString() : 'Rolling'}\n`;
+      message += `📅 Deadline: ${schol.deadline ? new Date(schol.deadline).toLocaleDateString() : 'Not set (check the official site)'}\n`;
       message += `🆔 ID: \`${schol.id}\`\n\n`;
     });
 
@@ -603,22 +687,63 @@ bot.command('checklist', async (ctx) => {
   );
 
   try {
-    const tasks = await generateScholarshipChecklist(schoolId);
+    const { tasks, created, deadline, deadlineEstimated } = await generateScholarshipChecklist(schoolId);
     if (tasks.length === 0) {
       return ctx.reply('⚠️ No checklist tasks could be generated for that programme.');
     }
 
-    let message = `📋 *Application Tasks Checklist Generated!*\n\n`;
+    let message = created
+      ? `📋 *Application Tasks Checklist Generated!*\n`
+      : `📋 *This programme already has open tasks* (nothing new created):\n`;
+    message += deadlineEstimated
+      ? `⚠️ No real deadline stored, so due dates count back from an *estimate* (${deadline.toLocaleDateString()}). Set it with \`/deadline ${schoolId} YYYY-MM-DD\`.\n\n`
+      : `📅 Deadline: ${deadline.toLocaleDateString()}\n\n`;
     tasks.forEach((task, idx) => {
       message += `${idx + 1}. [${task.priority.toUpperCase()}] ${escapeMarkdown(task.description)}\n`;
-      message += `   📅 Due: ${new Date(task.due_date).toLocaleDateString()}\n\n`;
+      message += `   📅 Due: ${new Date(task.due_date).toLocaleDateString()} · 🆔 \`${task.id}\`\n\n`;
     });
 
-    message += `💡 _Tasks saved to database! Use /tasks to view your active schedule._`;
+    message += `💡 _Use /tasks to view your schedule and /done <ID> to tick items off._`;
     return ctx.reply(message, { parse_mode: 'Markdown' });
   } catch (error: any) {
     console.error('Checklist command error:', error);
     return ctx.reply(`⚠️ Error generating checklist: ${escapeMarkdown(error.message)}`);
+  }
+});
+
+// /deadline <school_id> <YYYY-MM-DD> - store the real application deadline
+bot.command('deadline', async (ctx) => {
+  const [, schoolId, dateText] = ctx.message.text.trim().split(/\s+/);
+  const date = dateText && /^\d{4}-\d{2}-\d{2}$/.test(dateText) ? new Date(`${dateText}T23:59:00Z`) : null;
+  if (!schoolId || !date || Number.isNaN(date.getTime())) {
+    return ctx.reply('⚠️ Usage: `/deadline <school_id> YYYY-MM-DD`', { parse_mode: 'Markdown' });
+  }
+
+  try {
+    const { data, error } = await supabase
+      .from('programmes')
+      .update({ application_deadline: date.toISOString() })
+      .eq('id', schoolId)
+      .select('name')
+      .maybeSingle();
+    if (error) throw error;
+    if (!data) {
+      return ctx.reply(`⚠️ Programme \`${escapeMarkdown(schoolId)}\` not found.`, { parse_mode: 'Markdown' });
+    }
+
+    // Keep the linked scholarship in step so /scholarships shows the real date.
+    await supabase.from('scholarships').update({ deadline: date.toISOString() }).eq('programme_id', schoolId);
+
+    return ctx.reply(
+      `✅ Deadline for *${escapeMarkdown(data.name)}* set to ${date.toLocaleDateString()}.\n` +
+        `_Existing checklist tasks keep their dates; new checklists count back from this deadline._`,
+      { parse_mode: 'Markdown' }
+    );
+  } catch (error: any) {
+    console.error('Deadline command error:', error);
+    return ctx.reply(
+      `⚠️ Failed to set deadline: ${error.message}\n(Has supabase/migrations/002_bugfixes.sql been run?)`
+    );
   }
 });
 
@@ -684,14 +809,41 @@ bot.command('tasks', async (ctx) => {
 
     let message = `📅 *Active Application Tasks*\n\n`;
     tasks.forEach((task, idx) => {
+      const overdue = new Date(task.due_date).getTime() < Date.now() ? ' ⏰ overdue' : '';
       message += `${idx + 1}. [${task.priority.toUpperCase()}] ${escapeMarkdown(task.description)}\n`;
-      message += `   📅 Due Date: ${new Date(task.due_date).toLocaleDateString()}\n\n`;
+      message += `   📅 Due Date: ${new Date(task.due_date).toLocaleDateString()}${overdue}\n`;
+      message += `   🆔 \`${task.id}\`\n\n`;
     });
+    message += `💡 _Mark one finished with_ \`/done <task_id>\``;
 
     return ctx.reply(message, { parse_mode: 'Markdown' });
   } catch (error: any) {
     console.error('Tasks command error:', error);
     return ctx.reply('⚠️ Failed to query tasks.');
+  }
+});
+
+// /done <task_id> - mark a task completed
+bot.command('done', async (ctx) => {
+  const taskId = ctx.message.text.trim().split(/\s+/)[1];
+  if (!taskId) {
+    return ctx.reply('⚠️ Usage: `/done <task_id>` (IDs are listed by /tasks)', { parse_mode: 'Markdown' });
+  }
+
+  try {
+    const { data, error } = await supabase
+      .from('tasks')
+      .update({ status: 'completed' })
+      .eq('id', taskId)
+      .select('description')
+      .maybeSingle();
+    if (error || !data) {
+      return ctx.reply(`⚠️ Task \`${escapeMarkdown(taskId)}\` not found.`, { parse_mode: 'Markdown' });
+    }
+    return ctx.reply(`✅ Done: ${escapeMarkdown(data.description)}`, { parse_mode: 'Markdown' });
+  } catch (error: any) {
+    console.error('Done command error:', error);
+    return ctx.reply('⚠️ Failed to update task.');
   }
 });
 
@@ -759,8 +911,7 @@ async function handleSaveSopSample(ctx: any, sampleText: string) {
       if (updateErr) throw updateErr;
     } else {
       const { error: insertErr } = await supabase.from('user_profile').insert({
-        full_name: 'Chukwuemeka Abiodun Ezeliora',
-        headline: 'Computer Scientist & Cloud Systems Engineer',
+        full_name: 'Candidate',
         parsed_json: { sop_sample: sampleText }
       });
       if (insertErr) throw insertErr;
@@ -819,7 +970,7 @@ bot.command('resume', async (ctx) => {
           `📝 *Resume text (truncated)*:\n${escapeMarkdown(
             truncate(profile.raw_resume_text || 'No resume text stored.', 2500)
           )}\n\n` +
-          `_Update with_ \`/resume update <text>\` _or paste CV text directly (100+ chars)._`,
+          `_Update with_ \`/resume update <text>\` _or paste CV text directly, then send_ \`/resume confirm\`_._`,
         { parse_mode: 'Markdown' }
       );
     } catch (err: any) {
@@ -828,7 +979,43 @@ bot.command('resume', async (ctx) => {
     }
   }
 
-  if (updateText.length < 50) {
+  const fieldMatch = raw.match(/^(name|headline)\s+([\s\S]+)$/i);
+  if (fieldMatch) {
+    const field = fieldMatch[1].toLowerCase() === 'name' ? 'full_name' : 'headline';
+    const value = fieldMatch[2].trim().slice(0, 255);
+    try {
+      const { data: profile, error } = await supabase.from('user_profile').select('id').limit(1).maybeSingle();
+      if (error) throw error;
+      const { error: writeError } = profile
+        ? await supabase
+            .from('user_profile')
+            .update({ [field]: value, updated_at: new Date().toISOString() })
+            .eq('id', profile.id)
+        : await supabase
+            .from('user_profile')
+            .insert({ full_name: field === 'full_name' ? value : 'Candidate', [field]: value });
+      if (writeError) throw writeError;
+      return ctx.reply(`✅ Profile ${field === 'full_name' ? 'name' : 'headline'} set to: ${escapeMarkdown(value)}`, {
+        parse_mode: 'Markdown'
+      });
+    } catch (err: any) {
+      console.error('Resume field update error:', err);
+      return ctx.reply(`⚠️ Failed to update profile: ${escapeMarkdown(err.message)}`);
+    }
+  }
+
+  let newResumeText = updateText;
+  if (raw.toLowerCase() === 'confirm') {
+    if (!pendingCvPaste || Date.now() - pendingCvPaste.at > PENDING_CV_TTL_MS) {
+      pendingCvPaste = null;
+      return ctx.reply('⚠️ No pasted CV is waiting. Paste your CV text again, or use `/resume update <text>`.', {
+        parse_mode: 'Markdown'
+      });
+    }
+    newResumeText = pendingCvPaste.text;
+  }
+
+  if (newResumeText.length < 50) {
     return ctx.reply(
       '⚠️ That looks too short. Usage: `/resume update <paste your full CV text>` (50+ characters).',
       { parse_mode: 'Markdown' }
@@ -846,18 +1033,18 @@ bot.command('resume', async (ctx) => {
     if (profile) {
       const { error: updateError } = await supabase
         .from('user_profile')
-        .update({ raw_resume_text: updateText, updated_at: new Date().toISOString() })
+        .update({ raw_resume_text: newResumeText, updated_at: new Date().toISOString() })
         .eq('id', profile.id);
       if (updateError) throw updateError;
     } else {
       const { error: insertError } = await supabase.from('user_profile').insert({
-        full_name: 'DevOps Candidate',
-        headline: 'DevOps & Cloud Engineer',
-        raw_resume_text: updateText
+        full_name: 'Candidate',
+        raw_resume_text: newResumeText
       });
       if (insertError) throw insertError;
     }
 
+    pendingCvPaste = null;
     return ctx.reply('✅ *Base Resume Updated!* All future AI tailoring and SOP generation will use this baseline.', {
       parse_mode: 'Markdown'
     });
@@ -867,38 +1054,25 @@ bot.command('resume', async (ctx) => {
   }
 });
 
-// Text message listener for direct CV text pastes
+// Text message listener for direct CV text pastes. A long message that looks
+// like a CV is held, not saved: the user confirms with /resume confirm, so an
+// ordinary long message can never silently replace the stored CV.
+const PENDING_CV_TTL_MS = 30 * 60 * 1000;
+let pendingCvPaste: { text: string; at: number } | null = null;
+
 bot.on('text', async (ctx, next) => {
   const text = ctx.message.text;
   if (text.startsWith('/')) return next();
 
+  const lower = text.toLowerCase();
   if (
     text.length > 100 &&
-    (text.toLowerCase().includes('experience') ||
-      text.toLowerCase().includes('skills') ||
-      text.toLowerCase().includes('education'))
+    (lower.includes('experience') || lower.includes('skills') || lower.includes('education'))
   ) {
-    const { data: profile } = await supabase
-      .from('user_profile')
-      .select('id')
-      .limit(1)
-      .maybeSingle();
-
-    if (profile) {
-      await supabase
-        .from('user_profile')
-        .update({ raw_resume_text: text, updated_at: new Date().toISOString() })
-        .eq('id', profile.id);
-    } else {
-      await supabase.from('user_profile').insert({
-        full_name: 'DevOps Candidate',
-        headline: 'DevOps & Cloud Engineer',
-        raw_resume_text: text
-      });
-    }
-
+    pendingCvPaste = { text, at: Date.now() };
     return ctx.reply(
-      '✅ *Base Resume Updated via Telegram!* All future AI tailoring will use this updated CV baseline.',
+      `📄 That looks like a CV (${text.length} characters).\n` +
+        `Send \`/resume confirm\` within 30 minutes to make it your base CV, or ignore this message to keep the current one.`,
       { parse_mode: 'Markdown' }
     );
   }

@@ -101,7 +101,7 @@ sequenceDiagram
   1. Iterates over seed items and executes `UPSERT` on the `programmes` table using `onConflict: 'main_link'`.
   2. For fully funded programmes (`is_fully_funded: true`), looks up an existing scholarship by `application_link`.
   3. **Existing scholarship**: refreshes name/provider/country/coverage/eligibility/tags but **preserves the existing `deadline`**, so restarts never shift a real deadline.
-  4. **New scholarship**: inserts a placeholder deadline of **`now + 4 months`** (`deadlineDate.setMonth(now.getMonth() + 4)`). Replace it with the real university deadline in Supabase.
+  4. **New scholarship**: inserts `deadline = NULL` (the seeds carry no real date). Set the real deadline with `/deadline <school_id> YYYY-MM-DD`.
 * **Database Mutations**:
   * **`programmes`**: `name`, `university`, `country`, `field`, `degree_level`, `tuition_fee`, `is_fully_funded`, `duration`, `main_link`, `notes`.
   * **`scholarships`**: `programme_id`, `name`, `provider`, `country`, `coverage`, `eligibility_summary`, `deadline`, `application_link`, `tags`.
@@ -128,7 +128,7 @@ sequenceDiagram
     🆔 ID: `4f3e2b1a-9c8d-4e7f-b2a1-0e9d8c7b6a5f`
     🔗 [Programme Link](https://secclo.aalto.fi/)
     ```
-  * `/scholarships` renders fully funded scholarship deadlines (displaying the `now + 4 months` deadline from `scholarships.deadline`):
+  * `/scholarships` renders fully funded scholarship deadlines (displaying `scholarships.deadline`, or "Not set" until `/deadline` is used):
     ```text
     🏆 Fully-Funded Scholarships
 

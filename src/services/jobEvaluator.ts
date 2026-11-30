@@ -134,15 +134,14 @@ Respond ONLY with a valid JSON object matching:
     return result;
   } catch (err: any) {
     console.error('⚠️ Job evaluation error:', err.message);
-    const result: JobEvaluationResult = {
+    // Deliberately NOT persisted: caching a placeholder would show a fake 3/5
+    // on the dashboard and Sheet for a week. The next call retries the AI.
+    return {
       match_score: 3,
       matched_skills: asStringArray(job.tech_stack_tags).slice(0, 4),
       skill_gaps: [],
-      red_flags: ['AI evaluation failed — score is a neutral fallback.'],
-      fit_summary: 'DevOps & Cloud alignment (fallback score).'
+      red_flags: ['AI evaluation failed — score is a neutral placeholder.'],
+      fit_summary: 'AI scoring failed; this is a placeholder, not a real score. Try /jobs rescore later.'
     };
-
-    await persistEvaluation(job.id, result);
-    return result;
   }
 }

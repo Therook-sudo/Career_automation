@@ -54,14 +54,14 @@ This document defines the formal component ownership contracts, runtime topologi
 * **Owns**:
   * Sourcing and seeding European and international MSc programmes (`SEED_PROGRAMMES`) and linked fully-funded scholarships.
   * Writing programme metadata into `programmes` (`UPSERT` on `main_link`).
-  * Refreshing scholarship metadata for existing rows while **preserving an existing `deadline`**, so restarts stop pushing real deadlines four months into the future. A `now + 4 months` placeholder is only used when a scholarship row is first inserted.
+  * Refreshing scholarship metadata for existing rows. Deadlines are never written by the seed: new scholarship rows start with `deadline = NULL`, and the real date is set with `/deadline <school_id> YYYY-MM-DD` (stored on `programmes.application_deadline` and copied to the linked scholarship).
 * **Talks to**:
   * Supabase Client (`supabase.from('programmes')`, `supabase.from('scholarships')`).
 * **Does NOT own**:
   * Checklist generation (owned by `checklistGenerator.ts`) or SOP drafting (owned by `sopGenerator.ts`).
 * **Trigger Points**:
   * 5 seconds after startup.
-  * Every 24 hours via `setInterval` (metadata refresh only; deadlines are preserved).
+  * Every 24 hours via `setInterval` (metadata refresh only; deadlines are never touched).
   * On demand via `/fetch_schools`.
 * **Failure Modes & Degradation**:
   * *Database Upsert Failure*: The loop logs the failing record, skips incrementing `progInserted`/`scholInserted`, and continues with the remaining seeds; the function returns `{ programmesCount, scholarshipsCount }` and logs a summary. Startup/scheduled rejections are caught by `.catch()` in `src/bot/index.ts` and logged as `Initial school fetch error` / `Scheduled school fetch error`. `/fetch_schools` returns a user-facing completion or failure message.
@@ -98,18 +98,18 @@ All AI services share `src/lib/gemini.ts`, which reads `GEMINI_MODEL` (default `
 * **Failure Modes & Degradation**:
   * *Cached Score*: If `match_score` and `evaluated_at` are present and under seven days old, the persisted evaluation is returned without an API call unless `force = true`.
   * *Missing `GEMINI_API_KEY` (`!genAI`)*: Evaluates candidate skills against `job.tech_stack_tags`, computing rule-based score `score = Math.min(5, Math.max(1, Math.round((matched.length / (requiredTags.length || 1)) * 5)))`, returning the matched/gap arrays and a fallback summary; the result is persisted.
-  * *Gemini Runtime Error / JSON Parse Error*: Catches error, logs `console.error('⚠️ Job evaluation error:', err.message)`, returns a neutral 3-star fallback with a red flag noting the failure, and persists it.
+  * *Gemini Runtime Error / JSON Parse Error*: Catches error, logs `console.error('⚠️ Job evaluation error:', err.message)`, returns a neutral 3-star placeholder with a red flag noting the failure. The placeholder is **not** persisted, so the next call retries the AI instead of serving a fake cached score for seven days.
 
 #### B. Resume Tailoring Engine (`src/services/aiTailor.ts`)
 * **Owns**:
   * Generating tailored 3-sentence summary, aligned keywords, and customized bullet points for target `job_id`.
-  * Inserting/updating `job_applications` record with initial status `planning`, `application_channel: 'portal'`, and `date_applied: new Date().toISOString()`.
+  * Inserting/updating `job_applications` record with initial status `planning` and `application_channel: 'portal'`. `date_applied` is left empty: it is set by `/status <job_id> applied` (or any later status) the first time the application leaves `planning`.
 * **Talks to**:
   * Google Gemini API (`gemini-2.5-flash`), Supabase Client (`user_profile`, `jobs`, `job_applications`).
 * **Does NOT own**:
   * Physical PDF/DOCX rendering or export.
 * **Failure Modes & Degradation**:
-  * *Missing `GEMINI_API_KEY` (`!genAI`)*: Generates mock tailored output with tailored summary, keywords from `job.tech_stack_tags` (or `['Kubernetes', 'Docker', 'AWS', 'Terraform', 'CI/CD']`), and 3 static bullets (Kubernetes infrastructure, Terraform automation reducing downtime by 40%, DevSecOps image scanning), saves record to `job_applications` with `status: 'planning'`, and returns mock result.
+  * *No stored CV / missing `GEMINI_API_KEY`*: Throws (`requireResumeText` / `requireAi`) instead of generating mock bullets, because a template would invent experience. `/apply` reports the reason.
   * *Gemini API Runtime / Parse Failure*: Logs `console.error('⚠️ Gemini AI Tailoring error:', error.message)` and throws error; `/apply` bot command catches and alerts user: `"⚠️ Error tailoring resume: <error_message>"`.
 
 #### C. STAR Interview Prep Generator (`src/services/interviewPrep.ts`)
@@ -120,7 +120,7 @@ All AI services share `src/lib/gemini.ts`, which reads `GEMINI_MODEL` (default `
 * **Does NOT own**:
   * Application tracking or state mutation.
 * **Failure Modes & Degradation**:
-  * *Missing `GEMINI_API_KEY` (`!genAI`)*: Returns 2 hardcoded STAR stories (Downtime reduction via Terraform/K8s CI/CD, and Container DevSecOps scanning via Trivy) plus 3 core technical questions (zero-downtime K8s rollouts, Terraform team state management, microservice secrets security).
+  * *No stored CV / missing `GEMINI_API_KEY`*: Throws instead of returning hardcoded stories; the prompt also forbids inventing employers, projects, tools, or numbers.
   * *Gemini API Runtime / Parse Failure*: Logs `console.error('⚠️ Interview prep generation error:', err.message)` and throws error; `/prep` bot command catches and alerts user: `"⚠️ Error generating interview prep: <error_message>"`.
 
 #### D. Application Form Answer Assistant (`src/services/applicationAnswers.ts`)
@@ -131,12 +131,13 @@ All AI services share `src/lib/gemini.ts`, which reads `GEMINI_MODEL` (default `
 * **Does NOT own**:
   * Automated form submission into third-party applicant portals.
 * **Failure Modes & Degradation**:
-  * *Missing `GEMINI_API_KEY` (`!genAI`)*: Returns static template answer string referencing candidate's hands-on Kubernetes, Terraform, and cloud infrastructure experience.
-  * *Gemini API Runtime / Generation Failure*: Internal catch block logs `console.error('⚠️ Application answer error:', err.message)` and returns fallback string: `"I am enthusiastic about the ${role} role at ${company}. My technical background in Cloud Architecture, Kubernetes, and automated CI/CD enables me to add immediate value to your infrastructure team."` without throwing or crashing the bot.
+  * *No stored CV / missing `GEMINI_API_KEY`*: Throws; `/answer` reports the error. There is no canned answer, because it would claim experience the candidate may not have.
+  * *Gemini API Runtime / Generation Failure*: The error propagates to `/answer`, which reports it. (Previously this returned a canned string: `"I am enthusiastic about the ${role} role at ${company}. My technical background in Cloud Architecture, Kubernetes, and automated CI/CD enables me to add immediate value to your infrastructure team."` without throwing or crashing the bot.
 
 #### E. Document Checklist Generator (`src/services/checklistGenerator.ts`)
 * **Owns**:
-  * Extracting required admission items from programme notes, calculating due dates backwards from the linked scholarship deadline (or `now + 3 months` when no deadline exists), and inserting structured tasks into `tasks` table with `status: 'pending'`.
+  * Extracting required admission items from programme notes, calculating due dates backwards from `programmes.application_deadline`, then the linked scholarship deadline, then a flagged `now + 3 months` estimate (due dates are never placed in the past), and inserting structured tasks into `tasks` table with `status: 'pending'`.
+  * Idempotency: if the programme's application already has `pending`/`in_progress` tasks, they are returned (`created: false`) instead of inserting a duplicate set.
   * Creating/getting `scholarship_applications` record with initial status `planning` (one per programme, enforced by a unique constraint).
 * **Talks to**:
   * Google Gemini API (`gemini-2.5-flash`), Supabase Client (`programmes`, `scholarship_applications`, `tasks`, `user_profile`).
@@ -155,14 +156,15 @@ All AI services share `src/lib/gemini.ts`, which reads `GEMINI_MODEL` (default `
 * **Does NOT own**:
   * University application submission.
 * **Failure Modes & Degradation**:
-  * *Missing `GEMINI_API_KEY` (`!genAI`)*: Generates structured template SOP referencing applicant name, target programme, university, and country; persists draft to `scholarship_applications`.
+  * *No stored CV / missing `GEMINI_API_KEY`*: Throws instead of writing a template SOP. The prompt forbids inventing grades, honours, theses, employers, or metrics.
   * *Gemini API Runtime Error*: Logs `console.error('⚠️ Gemini SOP Generator error:', err.message)` and throws error; `/sop` bot command catches and alerts user: `"⚠️ Error generating SOP: <error_message>"`.
 
 #### G. Weekly Metrics & Velocity Engine (`src/services/metricsEngine.ts`)
 * **Owns**:
   * Aggregating 7-day funnel metrics: sourced jobs count (`gte('created_at', weekStart)`), applications count, response count (`status IN ('interview','offer','rejected')`), active interviews, offers this week, outreach sent/replied counts, DM reply rate, and offer rate.
-  * Calculating ghosting rate as the percentage of `job_applications` older than 14 days still marked `applied`.
-  * Calculating **real average response latency** from `job_applications.date_applied`/`created_at` to `last_update` for responded applications (0 / "no responses yet" when none exist).
+  * Counting applications submitted this week by `date_applied` (not row creation: `/apply` alone creates a `planning` row).
+  * Calculating ghosting rate as the share of applications submitted (`date_applied`) more than 14 days ago that are still `applied` or `no_response`.
+  * Calculating **real average response latency** from `job_applications.date_applied` to `last_update` (set by `/status`) for responded applications (0 / "no responses yet" when none exist).
   * Calling Gemini AI to produce strategic synthesis and insights summary.
   * Persisting weekly rollups into `metrics` table (`UNIQUE(category, week_start)`).
 * **Talks to**:
@@ -181,8 +183,8 @@ All AI services share `src/lib/gemini.ts`, which reads `GEMINI_MODEL` (default `
 #### A. Recruiter Lead Discovery (`src/services/leadFinder.ts`)
 * **Owns**:
   * Proposing hiring manager / technical recruiter contact profiles based on target company.
-  * Reusing an existing `contacts` row, or inserting a proposed contact with `email: null`, `confidence_score: 0.2`, and `source: 'Proposed (unverified)'` when no verified address is supplied.
-  * Upgrading an existing contact to `email`, `confidence_score: 1.0`, `source: 'Manual verification'` when `/outreach <job_id> <email>` supplies one.
+  * Without an email: reusing a contact at the same company that already has an email, or returning an unsaved proposal (`source: 'Proposed (unverified)'`). Placeholder company names (`Google Alerts Lead`, `Unknown`, `Target Company`) are never used for matching, since unrelated jobs share them.
+  * With a supplied email: identifying the contact by that email (case-insensitive) or inserting a new one with `confidence_score: 1.0`, `source: 'Manual verification'`. An existing contact's email is never overwritten.
 * **Talks to**:
   * Supabase Client (`contacts`).
 * **Does NOT own**:
@@ -194,10 +196,10 @@ All AI services share `src/lib/gemini.ts`, which reads `GEMINI_MODEL` (default `
 
 #### B. Outreach Email Service (`src/services/emailOutreach.ts`)
 * **Owns**:
-  * `draftPersonalizedEmail`: Generates cold email draft via Gemini AI or 4-stage fallback templates (Stage 1: initial outreach, Stage 2: short reminder, Stage 3: value-add project link, Stage 4: breakup email).
+  * `draftPersonalizedEmail`: Generates cold email draft via Gemini AI (grounded in the stored CV) or 4-stage plain fallback templates that make no claims beyond the stored headline (Stage 1: initial outreach, Stage 2: short reminder, Stage 3: check-in / value-add, Stage 4: breakup email).
   * `scheduleOutreachEmail`: Inserts an outreach record into `email_outreach` with `status: 'scheduled'`, `channel: 'email'`, and `follow_up_sequence_id: sequenceStage` (invoked by `/outreach` command and by follow-up scheduling).
-  * `sendOutreachEmail`: Dispatches via Resend API using `OUTREACH_SENDER_EMAIL` (default `'onboarding@resend.dev'`), stores `provider_message_id`, and transitions status to `'sent'` or `'bounced'`.
-  * `processScheduledOutreach`: Background dispatcher that selects due `scheduled` emails (`send_at <= now`), enforces `OUTREACH_DAILY_CAP` (default 15), sends up to `OUTREACH_BATCH_SIZE` (default 10), and queues the next stage with delays 2/3/5 days after stages 1/2/3.
+  * `sendOutreachEmail`: Dispatches via Resend API using `OUTREACH_SENDER_EMAIL` (default `'onboarding@resend.dev'`), stores `provider_message_id`, and transitions status to `'sent'`. On an API error it keeps the row `scheduled`, pushes `send_at` back with exponential backoff, and records `send_attempts` / `last_error`; after `OUTREACH_MAX_ATTEMPTS` (default 5) the row becomes `'failed'`.
+  * `processScheduledOutreach`: Background dispatcher that selects due `scheduled` emails (`send_at <= now`), enforces `OUTREACH_DAILY_CAP` (default 15, counted by `sent_at` today regardless of later status), never overlaps a previous run, sends up to `OUTREACH_BATCH_SIZE` (default 10), and queues the next stage with delays 2/3/5 days after stages 1/2/3.
   * `cancelSequenceOnReply`: Updates pending records for a contact to `status: 'cancelled'` and marks sent outreach as `replied`.
   * `listPendingOutreach`: Read model for `/outreach_pending`.
 * **Talks to**:
@@ -207,7 +209,7 @@ All AI services share `src/lib/gemini.ts`, which reads `GEMINI_MODEL` (default `
 * **Failure Modes & Degradation**:
   * *Missing `RESEND_API_KEY`*: In development, simulates a send and transitions status to `'sent'`; in production (`NODE_ENV=production`), logs an error and leaves the record scheduled rather than pretending it was delivered.
   * *Invalid Recipient*: Marks the record `'bounced'` instead of sending to `test@example.com`.
-  * *Resend API Error / `sendError`*: Transitions status to `'bounced'` in `email_outreach`; no automatic retry.
+  * *Resend API Error / `sendError`*: Not treated as a bounce (real bounces arrive via the webhook). Retried with backoff; marked `'failed'` after `OUTREACH_MAX_ATTEMPTS`.
   * *Daily Cap Reached*: Skips dispatch for the rest of the UTC day; due records remain `'scheduled'`.
   * *Duplicate Follow-Up*: `scheduleNextFollowUp` checks for an existing stage before inserting.
 
@@ -313,7 +315,7 @@ The Telegram bot (`src/bot/index.ts`) registers command handlers, message listen
 | `/sop_sample <text>` | `bot.command('sop_sample')` (alias `/sopsample`, `/sop sample`) | Stores user's writing style sample in `user_profile.parsed_json`. |
 | `/resume` | `bot.command('resume')` | Displays the stored base CV profile. |
 | `/resume update <text>` | `bot.command('resume')` | Replaces `user_profile.raw_resume_text`. |
-| *Direct CV Text Paste*| `bot.on('text')` | Intercepts pasted CV text (>100 chars containing 'experience', 'skills', or 'education') and updates `user_profile.raw_resume_text`. |
+| *Direct CV Text Paste*| `bot.on('text')` | Holds pasted CV-like text (>100 chars containing 'experience', 'skills', or 'education') for 30 minutes; it is saved to `user_profile.raw_resume_text` only after `/resume confirm`. |
 
 ### 4.2 Advertised `/help` Menu Actions & Resolution Mapping
 
